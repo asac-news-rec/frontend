@@ -17,7 +17,8 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:[{reader_key:'r',origin_persona_id:'synthetic-tech'}],articles:[{article_key:'a'}]}));
  const listen=async server=>{server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(r=>server.close(r)));return `http://127.0.0.1:${server.address().port}`;};
  const token=randomUUID(),secret=randomUUID();let issued=0,lose=true,unavailable=false,duplicate=0;
- const offered=new Map(),actions=new Map(),feedReaders=[];
+ const offered=new Map(),actions=new Map(),feedReaders=[],likes=new Set();
+ let likeRequests=0,likeFailure=false,alreadyLiked=false;
  const sign=id=>createHmac('sha256',secret).update(id).digest('hex');
  const decode=req=>{const value=/news_reader=([^;]+)/.exec(req.headers.cookie||'')?.[1];if(!value)return null;const [id,sig]=value.split('.');return sign(id)===sig?id:null;};
  const reply=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
@@ -46,6 +47,12 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
    return reply(res,200,{reader_id:id});
   }
   if(!id)return reply(res,401,{});
+  if(req.url==='/api/v1/news/fixture-article/like'){
+   assert.equal(req.method,'PUT');likeRequests++;
+   if(likeFailure)return reply(res,503,{});
+   const changed=!alreadyLiked&&!likes.has(id);likes.add(id);
+   return reply(res,200,{article_id:'fixture-article',is_liked:true,changed});
+  }
   assert.equal(req.url,'/api/v1/news/feed');feedReaders.push(id);
   const chunks=[];for await(const c of req)chunks.push(c);
   const filters=JSON.parse(Buffer.concat(chunks).toString());
@@ -56,9 +63,9 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  const base=`http://127.0.0.1:${port}`;
  const web=createDevServer({root,origin:base,backendBaseUrl:backend,logging:{url:logging,token}});
  web.listen(port,'127.0.0.1');await once(web,'listening');t.after(()=>new Promise(r=>web.close(r)));
- const run=async(name,visits,mode='smoke',selection='rank')=>{
+ const run=async(name,visits,mode='smoke',selection='rank',likeEvery='0')=>{
   const summary=resolve(dir,name+'.json');
-  const child=spawn(process.env.K6_BIN,['run','--quiet','scripts/logging-load/browser-flow.k6.js'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:selection==='interest'?'1':'2',VISITS:String(visits),MODE:mode,RATE:'2',DURATION_SECONDS:'2',MAX_VUS:'2',SELECTION:selection,PAUSE_MS:'0',VISIT_PAUSE_MS:'0',SUMMARY_PATH:summary,AUDIT:selection==='interest'?'1':'0',K6_NO_USAGE_REPORT:'true'},stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.env.K6_BIN,['run','--quiet','scripts/logging-load/browser-flow.k6.js'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:selection==='interest'?'1':'2',VISITS:String(visits),MODE:mode,RATE:'2',DURATION_SECONDS:'2',MAX_VUS:'2',SELECTION:selection,LIKE_EVERY:likeEvery,PAUSE_MS:'0',VISIT_PAUSE_MS:'0',SUMMARY_PATH:summary,AUDIT:selection==='interest'?'1':'0',K6_NO_USAGE_REPORT:'true'},stdio:['ignore','pipe','pipe']});
   let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
   const kill=setTimeout(()=>child.kill(),45000);const [code]=await once(child,'close');clearTimeout(kill);
   const result=await readFile(summary,'utf8').catch(()=>{throw new Error(`k6 exited ${code}: ${output}`);});
@@ -78,6 +85,22 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  assert.equal(interest.summary.metrics.events_accepted.values.count,4);
  assert.match(interest.output,/interest_selection/);
  assert.equal(interest.summary.inference_verified,false);
+ const withLikes=await run('likes',4,'smoke','interest','1');
+ assert.equal(withLikes.code,0,withLikes.output);
+ assert.equal(likeRequests,1);assert.equal(likes.size,1);
+ assert.equal(withLikes.summary.metrics.likes_changed.values.count,1);
+ assert.equal(withLikes.summary.metrics.events_accepted.values.count,5);
+ assert.equal([...actions.values()].filter(e=>e.event_type==='like').length,1);
+ alreadyLiked=true;
+ const existingLike=await run('like-already-set',2,'smoke','interest','1');
+ assert.equal(existingLike.code,0,existingLike.output);
+ assert.equal(existingLike.summary.metrics.likes_already_set.values.count,1);
+ assert.equal(existingLike.summary.metrics.events_accepted.values.count,2);
+ assert.equal([...actions.values()].filter(e=>e.event_type==='like').length,1);
+ likeFailure=true;
+ const failedLike=await run('like-failure',1,'smoke','interest','1');
+ assert.notEqual(failedLike.code,0);
+ assert.equal([...actions.values()].filter(e=>e.event_type==='like').length,1);
  unavailable=true;const before=actions.size;const bad=await run('outage',1);
  assert.notEqual(bad.code,0);assert.equal(actions.size,before);
  assert.equal(bad.summary.database_verified,false);

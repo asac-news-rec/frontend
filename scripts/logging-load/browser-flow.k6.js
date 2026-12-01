@@ -22,6 +22,11 @@ if(selection==='interest'){
 }
 const summaryPath=__ENV.SUMMARY_PATH||'data/k6-summary.json';
 const audit=__ENV.AUDIT==='1';
+const likeEvery=integer(__ENV.LIKE_EVERY,0,0,10000);
+if(likeEvery&&(selection!=='interest'||!audit))throw new Error('LIKES_REQUIRE_INTEREST_AUDIT');
+const likedArticles=new Set();
+let acknowledgedClicks=0;
+const likesChanged=new Counter('likes_changed'),likesAlreadySet=new Counter('likes_already_set');
 export const options={
  noCookiesReset:true, // Each VU is one reader, across repeated visits.
  maxRedirects:0,
@@ -122,12 +127,29 @@ export default function(data){
   sendEvent({event_id:uuid(),event_type:'article_open',event_time:new Date().toISOString(),impression_id:item.impression_id,page_type:'list'},
    {...context,article_id:item.article_id});
   seenArticles[item.article_id]=(seenArticles[item.article_id]||0)+1;
+  acknowledgedClicks++;
+  if(likeEvery&&acknowledgedClicks%likeEvery===0&&!likedArticles.has(item.article_id)){
+   const likeContext={...context,article_id:item.article_id};
+   if(item.is_liked===true){likedArticles.add(item.article_id);likesAlreadySet.add(1);auditRow({...likeContext,kind:'like_existing'});continue;}
+   const at=new Date().toISOString();
+   auditRow({...likeContext,kind:'like_intent'});
+   // Do not retry an ambiguous mutation: changed=false on retry cannot prove when it changed.
+   const response=http.put(base+'/api/v1/news/'+encodeURIComponent(item.article_id)+'/like',null,params('news/like'));
+   const result=body(response);
+   ensure(response.status===200&&result?.article_id===item.article_id&&result?.is_liked===true&&typeof result?.changed==='boolean','like_state_verified');
+   likedArticles.add(item.article_id);
+   auditRow({...likeContext,kind:'like_result',changed:result.changed});
+   if(result.changed){
+    likesChanged.add(1);
+    sendEvent({event_id:uuid(),event_type:'like',event_time:at,impression_id:item.impression_id,page_type:'list'},likeContext);
+   }else likesAlreadySet.add(1);
+  }
  }
  completed.add(1);flowFailed.add(false);
  sleep(visitPause/1000);
 }
 export function handleSummary(data){
- const result={mode,selection,source_on_server:'browser',inference_verified:false,database_verified:false,gcs_verified:false,
+ const result={mode,selection,like_every:likeEvery,source_on_server:'browser',inference_verified:false,database_verified:false,gcs_verified:false,
   notes:selection==='interest'?'Synthetic interest seeding: explicit category filters and least-clicked/revisit selection; no browser exposure, durable cookie export, or inference validation.':'HTTP API simulation; no actual browser exposure. rank mode transfers click positions/counts, not article semantics.',metrics:data.metrics};
  return {[summaryPath]:JSON.stringify(result,null,2),stdout:JSON.stringify({summary:summaryPath,completed_visits:data.metrics.completed_visits?.values?.count||0,accepted:data.metrics.events_accepted?.values?.count||0,duplicates:data.metrics.events_duplicate?.values?.count||0})+'\n'};
 }

@@ -140,7 +140,8 @@ MAX_VUS가 부족해 생긴 dropped_iterations는 서버 거절과 구분하며 
 ## 관심사 행동 적재 예시
 
 기존 BASE_URL/PATTERNS/MAPPING/ALLOW_REMOTE_LOAD 설정 후 실행합니다.
-아래는 독자 5명 × 20회이며 실제 화면 노출·체류를 꾸며 기록하지 않고 article_open만 전송합니다.
+아래는 독자 5명 × 20회이며 기본은 article_open만 전송합니다.
+실제 화면 노출·체류를 꾸며 기록하지 않습니다.
 VISIT_PAUSE_MS는 방문 간 대기, PAUSE_MS는 클릭 전 대기입니다. 쿠키는 실행 중에만 유지됩니다.
 
 ```powershell
@@ -157,6 +158,21 @@ k6 run --log-format raw --console-output 'data/<고유 실행명>-audit.jsonl' s
 
 audit의 interest_selection에는 category·선택 기사·이전 클릭 수·선택 정책·부족 건수가 남습니다.
 전송 의도와 ACK를 대조해 독자별 성공 클릭, 반복 기사, 서로 다른 기사 수를 집계합니다.
+
+### 좋아요 포함
+
+`$env:LIKE_EVERY='3'`을 추가하면 독자별 수락된 클릭 3건마다 해당 기사에 좋아요를 시도합니다.
+기본값 `0`은 비활성이며 interest 모드와 AUDIT=1에서만 허용합니다.
+화면과 동일하게 쿠키를 포함한 `PUT /api/v1/news/{article_id}/like`를 먼저 호출하고,
+article_id·is_liked=true·changed를 확인한 뒤 changed=true인 경우에만 `like` 행동 로그를 보냅니다.
+이미 좋아요 상태이거나 이번 실행에서 좋아요한 기사는 다시 누르거나 취소하지 않습니다.
+따라서 실제 좋아요 수는 클릭 수의 1/3보다 적을 수 있습니다.
+좋아요 API 응답이 유실되거나 실패하면 실제 반영 여부가 불명확하므로 재시도 없이 중단합니다.
+좋아요 저장과 로그 전송은 서로 다른 요청이며 원자적이지 않습니다. 로그 실패 시 저장만 남을 수 있습니다.
+audit의 like_intent/like_result/like_existing와 like 이벤트 ACK를 각각 확인해야 합니다.
+events_accepted는 좋아요 포함 시 article_open과 like 합계이며 클릭 수가 아닙니다.
+이전 2026-12-01 적재는 LIKE_EVERY=0이므로 클릭 140건에 좋아요가 포함되지 않았습니다.
+기존 실행의 쿠키를 보관하지 않아 이번 옵션으로 재실행하면 새 독자가 생성됩니다.
 
 ## 로컬 검증
 
