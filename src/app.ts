@@ -1,6 +1,6 @@
 import type {Article, ArticleSummary, Feed, FeedItem} from './types.js';
 import {likeButton,seedBackendLikes,backendLikeRevision} from './likes.js';
-import {getBackendArticle,getBackendPage,getBackendCategories,getBackendSubcategories,type FeedCursor} from './backend-api.js';
+import {getBackendArticle,getBackendPage,getBackendCategories,getBackendSubcategories,type FeedCursor,type FeedSort} from './backend-api.js';
 import {initializeSyntheticEvents,recordSyntheticOpen} from './synthetic-events.js';
 import {initializeBehavior,connectBehavior,recordBehavior} from './behavior-events.js';
 let openDetailImpressionId:string|null=null;
@@ -18,6 +18,7 @@ let subcategoryRequest=0;
 let observer: IntersectionObserver | undefined;
 let nextCursor: FeedCursor | null=null;
 let loadingMore=false;
+let autoLoadMore=true;
 let moreError='';
 let categoryError='';
 history.scrollRestoration='manual';
@@ -44,7 +45,14 @@ function closeDetail(){
   openDetailImpressionId=null;
   if(impressionId)recordBehavior('article_close',impressionId,'detail');
 }
-const state={category:'전체',subcategory:'전체',status:'loading',feed:null as Feed | null,articleId:null as string | null,error:'',request:0};
+const sorts: {value:FeedSort;label:string;description:string}[]=[
+  {value:'latest',label:'최신순',description:'최근 발행된 기사부터 보여드려요.'},
+  {value:'popular',label:'인기순',description:'집계 기준 최근 24시간 동안 조회한 독자가 많은 순서예요.'},
+  {value:'likes',label:'좋아요순',description:'집계 기준 최근 24시간에 등록되어 유지 중인 좋아요가 많은 순서예요.'},
+  {value:'trending',label:'급상승순',description:'집계 기준 최근 5분 동안 조회 횟수가 많은 순서예요.'},
+  {value:'recommended',label:'추천순',description:'나에게 추천된 순서로 기사를 보여드려요.'},
+];
+const state={sortBy:'latest' as FeedSort,category:'전체',subcategory:'전체',status:'loading',feed:null as Feed | null,articleId:null as string | null,error:'',notice:'',request:0};
 const selectedFilters=()=>({category:state.category==='전체'?null:state.category,subcategory:state.subcategory==='전체'?null:state.subcategory});
 const escape=(value: unknown)=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c as '&' | '<' | '>' | '"' | "'"]));
 const date=(value: string)=>new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(value));
@@ -55,36 +63,43 @@ function render(){
   behavior.beforeRender();
   observer?.disconnect();
   if(state.articleId){renderArticle();return;}
-  const restoreSubcategoryFocus=document.activeElement?.id==='subcategory';
+  const focusedControl=document.activeElement?.id;
   main.innerHTML=`<section class="intro"><div><div class="overline">YOUR DAILY PERSPECTIVE</div><h1>오늘의 세상,<br><em>나의 관심사</em>로 읽다.</h1><p>새로운 소식과 뜻밖의 발견을 한곳에서 만나보세요.</p></div><div class="intro-aside"><span class="edition">MY NEWS / FIRST EDITION</span><div class="edition-line"></div><p>하나의 세상,<br>서로 다른 시선.</p><span class="edition">PERSONALIZED READING</span></div></section>
-  <section class="feed"><div class="feed-heading"><div><span class="overline">FOR YOU</span><h2>최신 뉴스</h2></div><button id="refresh" class="refresh">↻ <span>다시 불러오기</span></button></div><div class="feed-meta"><span>${state.feed?`목록 생성 · ${date(state.feed.generatedAt)}`:'목록을 준비하고 있어요'}</span></div>
+  <section class="feed"><div class="feed-heading"><div><span class="overline">FOR YOU</span><h2>뉴스</h2></div><button id="refresh" class="refresh">↻ <span>다시 불러오기</span></button></div><div class="feed-meta"><span>${state.feed?`목록 생성 · ${date(state.feed.generatedAt)}`:'목록을 준비하고 있어요'}</span></div>
+  <div class="sort-filter"><label for="feed-sort">정렬 기준</label><select id="feed-sort" aria-describedby="sort-description">${sorts.map(sort=>`<option value="${sort.value}" ${state.sortBy===sort.value?'selected':''}>${sort.label}</option>`).join('')}</select><p id="sort-description">${sorts.find(sort=>sort.value===state.sortBy)!.description}</p></div>
   <nav class="categories" aria-label="기사 카테고리">${categories.map(c=>`<button data-category="${escape(c)}" aria-pressed="${state.category===c}" class="${state.category===c?'active':''}">${escape(c)}</button>`).join('')}</nav>
   ${state.category!=='전체'?`<div class="subcategory-filter"><label for="subcategory">소분류</label><select id="subcategory"><option value="전체">전체</option>${subcategories.map(c=>`<option value="${escape(c)}" ${state.subcategory===c?'selected':''}>${escape(c)}</option>`).join('')}</select></div>`:''}
-  ${categoryError?`<p role="alert">${escape(categoryError)} <button id="category-retry">다시 시도</button></p>`:''}<div id="results" aria-live="polite" aria-busy="${state.status==='loading'}">${results()}</div></section>`;
+  ${categoryError?`<p role="alert">${escape(categoryError)} <button id="category-retry">다시 시도</button></p>`:''}${state.notice?`<p class="feed-notice" role="status">${escape(state.notice)}</p>`:''}<div id="results" aria-live="polite" aria-busy="${state.status==='loading'}">${results()}</div></section>`;
   main.querySelector<HTMLButtonElement>('#refresh')!.onclick=()=>load();
+  main.querySelector<HTMLSelectElement>('#feed-sort')!.addEventListener('change',event=>{
+    const value=(event.target as HTMLSelectElement).value;
+    const sort=sorts.find(sort=>sort.value===value);
+    if(sort){state.sortBy=sort.value;void load();}
+  });
   main.querySelectorAll<HTMLButtonElement>('[data-category]').forEach(b=>b.onclick=()=>{state.category=b.dataset.category ?? state.category;state.subcategory='전체';subcategories=[];load();if(state.category!=='전체')loadSubcategories(state.category);});
   main.querySelector<HTMLSelectElement>('#subcategory')?.addEventListener('change',event=>{state.subcategory=(event.target as HTMLSelectElement).value;load();});
   main.querySelector('#category-retry')?.addEventListener('click',()=>{if(state.category==='전체')loadCategories();else loadSubcategories(state.category);});
-  if(restoreSubcategoryFocus)main.querySelector<HTMLSelectElement>('#subcategory')?.focus({preventScroll:true});
+  if(focusedControl==='subcategory'||focusedControl==='feed-sort')main.querySelector<HTMLSelectElement>(`#${focusedControl}`)?.focus({preventScroll:true});
   connectMore();behavior.observe();
   const retry=main.querySelector<HTMLButtonElement>('#retry');if(retry)retry.onclick=()=>load();
 }
 function results(){
   if(state.status==='loading')return '<div class="loading-label" role="status">뉴스를 준비하고 있어요…</div><div class="skeleton-grid">'+Array.from({length:3},()=>'<div class="skeleton"><div></div><span></span><span></span></div>').join('')+'</div>';
   if(state.status==='error')return `<div class="empty"><span class="empty-icon">!</span><h3>잠시 연결이 어려워요</h3><p>${escape(state.error)}</p><button class="primary" id="retry">다시 시도</button></div>`;
-  if(!state.feed?.items.length)return '<div class="empty"><span class="empty-icon">○</span><h3>아직 준비된 기사가 없어요</h3><p>다른 카테고리를 선택하거나 다시 불러와 주세요.</p></div>';
+  if(!state.feed?.items.length)return '<div class="empty"><span class="empty-icon">○</span><h3>아직 준비된 기사가 없어요</h3><p>다른 정렬이나 카테고리를 선택하거나 다시 불러와 주세요.</p></div>';
   return `<div class="cards">${state.feed.items.map(card).join('')}</div><div id="pagination">${pagination()}</div>`;
 }
 function pagination(){
   if(moreError)return `<p role="alert">${escape(moreError)}</p><button id="more">다시 불러오기</button>`;
   if(nextCursor===null)return '<p class="end-note">모든 기사를 확인했어요.</p>';
-  return `<div id="sentinel" role="status">${loadingMore?'기사를 더 불러오고 있어요…':'아래로 내리면 기사가 이어집니다.'}</div><button id="more" ${loadingMore?'disabled':''}>기사 더 보기</button>`;
+  return `<div id="sentinel" role="status">${loadingMore?'기사를 더 불러오고 있어요…':autoLoadMore?'아래로 내리면 기사가 이어집니다.':'기사 더 보기를 눌러 이어서 읽어주세요.'}</div><button id="more" ${loadingMore?'disabled':''}>기사 더 보기</button>`;
 }
 function connectMore(){
-  main.querySelector('#more')?.addEventListener('click',loadMore);
+  main.querySelector('#more')?.addEventListener('click',()=>{autoLoadMore=true;void loadMore();});
   const target=main.querySelector('#sentinel');
-  if(target&&nextCursor!==null&&!moreError&&'IntersectionObserver' in window){
-    observer=new IntersectionObserver(entries=>{if(entries.some(entry=>entry.isIntersecting))loadMore();},{rootMargin:'0px 0px 240px 0px'});
+  if(target&&nextCursor!==null&&!moreError&&autoLoadMore&&'IntersectionObserver' in window){
+    const token=state.request;
+    observer=new IntersectionObserver(entries=>{if(token===state.request&&autoLoadMore&&entries.some(entry=>entry.isIntersecting))loadMore();},{rootMargin:'0px 0px 240px 0px'});
     observer.observe(target);
   }
 }
@@ -96,24 +111,39 @@ async function loadMore(){
   const panel=main.querySelector('#pagination');
   if(panel)panel.innerHTML=pagination();
   try{
-    const page=await getBackendPage(cursor,{filters:selectedFilters()});
+    const page=await getBackendPage(cursor,{filters:selectedFilters(),sortBy:state.sortBy});
     if(token!==state.request)return;
     const known=new Set(state.feed.items.map(item=>item.article.id));
     const added=page.items.filter(item=>!known.has(item.article.id));
     state.feed.items.push(...added);nextCursor=page.nextCursor;added.forEach(item=>backendArticles.set(item.article.id,item.article));seedBackendLikes(added,false,likesAtStart);
     if(!state.articleId)main.querySelector('.cards')?.insertAdjacentHTML('beforeend',added.map(card).join(''));behavior.observe();
-  }catch(error){if(token!==state.request)return;moreError=error instanceof Error ? error.message : String(error);}
+  }catch(error){
+    if(token!==state.request)return;
+    if(error instanceof Error&&error.message==='BACKEND_HTTP_410'){
+      await load({recoverExpired:true});
+      return;
+    }
+    moreError=feedErrorMessage(error);
+  }
   finally{
     if(token===state.request){loadingMore=false;observer?.disconnect();const current=main.querySelector('#pagination');if(current){current.innerHTML=pagination();connectMore();}}
   }
 }
-async function load(){
-  const token=++state.request,likesAtStart=backendLikeRevision();state.status='loading';nextCursor=null;loadingMore=false;moreError='';render();
+function feedErrorMessage(error: unknown){
+  if(error instanceof Error&&error.message==='BACKEND_HTTP_503')return '뉴스를 잠시 불러올 수 없어요. 잠시 후 다시 시도해 주세요.';
+  return '뉴스를 불러오지 못했어요. 다시 시도해 주세요.';
+}
+async function load({recoverExpired=false}: {recoverExpired?:boolean}={}){
+  // A new generation owns cleanup; a superseded loadMore must not reset its state in finally.
+  const token=++state.request,likesAtStart=backendLikeRevision();
+  state.status='loading';state.feed=null;state.error='';
+  state.notice=recoverExpired?'이전 목록이 만료되었습니다. 새 목록에서는 기사와 순서가 달라질 수 있어요.':'';
+  nextCursor=null;loadingMore=false;autoLoadMore=!recoverExpired;moreError='';feedScrollY=0;render();
   try{
-    const feed=await getBackendPage(null,{filters:selectedFilters()});if(token!==state.request)return;
+    const feed=await getBackendPage(null,{filters:selectedFilters(),sortBy:state.sortBy});if(token!==state.request)return;
     state.feed=feed;nextCursor=feed.nextCursor;backendArticles.clear();feed.items.forEach(item=>backendArticles.set(item.article.id,item.article));seedBackendLikes(feed.items,true,likesAtStart);state.status='ready';
   }
-  catch(error){if(token!==state.request)return;state.status='error';state.error=error instanceof Error ? error.message : String(error);}
+  catch(error){if(token!==state.request)return;state.status='error';state.error=feedErrorMessage(error);}
   render();
 }
 async function loadCategories(){

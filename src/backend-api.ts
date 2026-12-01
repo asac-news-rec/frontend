@@ -42,18 +42,37 @@ async function request(route: string,body: object | undefined,method='POST',fetc
  return response.json();
 }
 
-export interface FeedCursor { published_at: string; article_id: string; returned_count: number }
+export type FeedSort = 'latest' | 'popular' | 'likes' | 'trending' | 'recommended';
+export interface LatestFeedCursor { published_at: string; article_id: string; returned_count: number }
+export interface RankedFeedCursor {
+ sort_by: 'popular' | 'likes' | 'trending';
+ snapshot_at: string;
+ rank_position: number;
+ returned_count: number;
+ category?: string | null;
+ subcategory?: string | null;
+}
+export type FeedCursor = LatestFeedCursor | RankedFeedCursor | string;
 
-function isFeedCursor(value: FeedCursor | null): boolean {
- return value===null||Boolean(value&&typeof value.published_at==='string'&&Number.isFinite(Date.parse(value.published_at))&&
-  typeof value.article_id==='string'&&value.article_id.length&&Number.isSafeInteger(value.returned_count)&&value.returned_count>0);
+function isFeedCursor(value: unknown,sortBy: FeedSort,filters: BackendFilters): boolean {
+ if(value===null)return true;
+ if(sortBy==='recommended')return typeof value==='string'&&value.length>0;
+ if(!value||typeof value!=='object'||Array.isArray(value))return false;
+ const cursor=value as Record<string,unknown>;
+ const positive=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>0;
+ const timestamp=(s:unknown)=>typeof s==='string'&&/(Z|[+-]\d{2}:\d{2})$/.test(s)&&Number.isFinite(Date.parse(s));
+ if(!positive(cursor.returned_count))return false;
+ if(sortBy==='latest')return timestamp(cursor.published_at)&&typeof cursor.article_id==='string'&&cursor.article_id.length>0;
+ // RankedFeedCursor binds the snapshot to these filters; omitted and null both mean all.
+ return cursor.sort_by===sortBy&&timestamp(cursor.snapshot_at)&&positive(cursor.rank_position)&&
+  (cursor.category??null)===(filters.category??null)&&(cursor.subcategory??null)===(filters.subcategory??null);
 }
 
-export async function getBackendPage(cursor: FeedCursor | null=null,{fetchImpl=fetch,getReaderId=getBackendReaderId,filters={}}: {fetchImpl?: typeof fetch; getReaderId?: typeof getBackendReaderId; filters?: BackendFilters}={}){
+export async function getBackendPage(cursor: FeedCursor | null=null,{fetchImpl=fetch,getReaderId=getBackendReaderId,filters={},sortBy='latest'}: {fetchImpl?: typeof fetch; getReaderId?: typeof getBackendReaderId; filters?: BackendFilters; sortBy?: FeedSort}={}){
  const readerId=await getReaderId();
- const response: {collection_enabled?:boolean; reader_id?: string; request_id: string; served_at: string; items: (BackendArticle & {impression_id:string;position:number})[]; next_cursor: FeedCursor | null}=await request('/news/feed',{...(cursor===null?{}:{cursor}),...(filters.category?{category:filters.category}:{}),...(filters.subcategory?{subcategory:filters.subcategory}:{})},'POST',fetchImpl);
+ const response: {collection_enabled?:boolean; reader_id?: string; request_id: string; served_at: string; items: (BackendArticle & {impression_id:string;position:number})[]; next_cursor: FeedCursor | null}=await request('/news/feed',{sort_by:sortBy,...(cursor===null?{}:{cursor}),...(filters.category?{category:filters.category}:{}),...(filters.subcategory?{subcategory:filters.subcategory}:{})},'POST',fetchImpl);
  if(!response||(response.reader_id!==undefined&&response.reader_id!==readerId)||typeof response.request_id!=='string'||!Number.isFinite(Date.parse(response.served_at))||
-  !Array.isArray(response.items)||!isFeedCursor(response.next_cursor))throw new Error('INVALID_BACKEND_FEED');
+  !Array.isArray(response.items)||!isFeedCursor(response.next_cursor,sortBy,filters))throw new Error('INVALID_BACKEND_FEED');
  const items=response.items.map(item=>{
   const article=readArticle(item);
   if(typeof item.impression_id!=='string'||!Number.isSafeInteger(item.position)||item.position<1)throw new Error('INVALID_BACKEND_ARTICLE');
@@ -61,7 +80,7 @@ export async function getBackendPage(cursor: FeedCursor | null=null,{fetchImpl=f
   return {article,rank:item.position,reason:'',impressionId:item.impression_id,isLiked:item.is_liked};
  });
  if(typeof response.collection_enabled==='boolean')setBehaviorCollection(response.collection_enabled);
- return {generatedAt:response.served_at,strategy:'backend_latest',requestId:response.request_id,
+ return {generatedAt:response.served_at,strategy:`backend_${sortBy}`,requestId:response.request_id,
   items,nextCursor:response.next_cursor};
 }
 
