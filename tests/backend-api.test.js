@@ -78,6 +78,24 @@ test('선택한 정렬·분류에 맞지 않거나 잘못된 커서는 응답 �
  }
 });
 
+test('집계 커서의 전체 분류는 생략·null을 허용하고 선택 분류의 다른 표현은 거절한다',async()=>{
+ const ranked={sort_by:'popular',snapshot_at:'2026-12-01T09:00:00+09:00',rank_position:27,returned_count:20};
+ const load=(next_cursor,filters={})=>getBackendPage(null,{sortBy:'popular',filters,getReaderId:async()=>readerId,
+  fetchImpl:async()=>Response.json({request_id:'r',served_at:'2026-12-01T00:00:00Z',items:[],next_cursor})});
+ for(const fields of [{},{category:null,subcategory:null}]){
+  const next={...ranked,...fields};
+  assert.deepEqual((await load(next)).nextCursor,next);
+  assert.deepEqual((await load(next,{category:null,subcategory:null})).nextCursor,next);
+ }
+ const filters={category:'경제',subcategory:'증권'};
+ assert.deepEqual((await load({...ranked,...filters},filters)).nextCursor,{...ranked,...filters});
+ for(const fields of [{},{category:null,subcategory:null},{category:'경제',subcategory:null},
+  {category:'경제',subcategory:'주식'},{category:{name:'경제'},subcategory:'증권'},{category:'경제 ',subcategory:'증권'}]){
+  await assert.rejects(load({...ranked,...fields},filters),/INVALID_BACKEND_FEED/);
+ }
+ await assert.rejects(load({...ranked,category:'',subcategory:''}),/INVALID_BACKEND_FEED/);
+});
+
 test('좋아요는 PUT·DELETE 요청 본문을 생략한다',async()=>{
  const calls=[];
  const fetchImpl=async(url,options)=>{calls.push({url,method:options.method,body:options.body});

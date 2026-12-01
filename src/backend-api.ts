@@ -63,6 +63,7 @@ function isFeedCursor(value: unknown,sortBy: FeedSort,filters: BackendFilters): 
  const timestamp=(s:unknown)=>typeof s==='string'&&/(Z|[+-]\d{2}:\d{2})$/.test(s)&&Number.isFinite(Date.parse(s));
  if(!positive(cursor.returned_count))return false;
  if(sortBy==='latest')return timestamp(cursor.published_at)&&typeof cursor.article_id==='string'&&cursor.article_id.length>0;
+ // RankedFeedCursor binds the snapshot to these filters; omitted and null both mean all.
  return cursor.sort_by===sortBy&&timestamp(cursor.snapshot_at)&&positive(cursor.rank_position)&&
   (cursor.category??null)===(filters.category??null)&&(cursor.subcategory??null)===(filters.subcategory??null);
 }

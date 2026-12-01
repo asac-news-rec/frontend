@@ -120,7 +120,7 @@ async function loadMore(){
   }catch(error){
     if(token!==state.request)return;
     if(error instanceof Error&&error.message==='BACKEND_HTTP_410'){
-      await load('목록이 만료되어 처음부터 다시 불러옵니다.');
+      await load({recoverExpired:true});
       return;
     }
     moreError=feedErrorMessage(error);
@@ -133,13 +133,17 @@ function feedErrorMessage(error: unknown){
   if(error instanceof Error&&error.message==='BACKEND_HTTP_503')return '뉴스를 잠시 불러올 수 없어요. 잠시 후 다시 시도해 주세요.';
   return '뉴스를 불러오지 못했어요. 다시 시도해 주세요.';
 }
-async function load(notice=''){
-  const token=++state.request,likesAtStart=backendLikeRevision();state.status='loading';state.feed=null;state.error='';state.notice=notice;nextCursor=null;loadingMore=false;autoLoadMore=!notice;moreError='';feedScrollY=0;render();
+async function load({recoverExpired=false}: {recoverExpired?:boolean}={}){
+  // A new generation owns cleanup; a superseded loadMore must not reset its state in finally.
+  const token=++state.request,likesAtStart=backendLikeRevision();
+  state.status='loading';state.feed=null;state.error='';
+  state.notice=recoverExpired?'이전 목록이 만료되었습니다. 새 목록에서는 기사와 순서가 달라질 수 있어요.':'';
+  nextCursor=null;loadingMore=false;autoLoadMore=!recoverExpired;moreError='';feedScrollY=0;render();
   try{
     const feed=await getBackendPage(null,{filters:selectedFilters(),sortBy:state.sortBy});if(token!==state.request)return;
     state.feed=feed;nextCursor=feed.nextCursor;backendArticles.clear();feed.items.forEach(item=>backendArticles.set(item.article.id,item.article));seedBackendLikes(feed.items,true,likesAtStart);state.status='ready';
   }
-  catch(error){if(token!==state.request)return;state.status='error';state.notice='';state.error=feedErrorMessage(error);}
+  catch(error){if(token!==state.request)return;state.status='error';state.error=feedErrorMessage(error);}
   render();
 }
 async function loadCategories(){
