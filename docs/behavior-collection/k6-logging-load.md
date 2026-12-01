@@ -56,7 +56,8 @@ ACK는 DB 커밋에 대한 서버 응답입니다. 독립적인 PostgreSQL 행 �
   기존 세션별 클릭 수(0건 포함)를 유지하되, ACK를 받은 클릭 이력에서 덜 읽은 기사를 우선하며
   매 4번째 방문은 이미 읽은 기사를 우선합니다. 일치 기사가 부족하면 shortfall을 기록하고
   관계없는 기사로 대체하지 않습니다. 적합 기사가 하나도 없으면 적재를 중단합니다.
-  mode=smoke, VUS=페르소나 수, AUDIT=1을 요구하며 한 VU가 한 독자를 유지합니다.
+  smoke/load 모두 지원하며 VUS는 페르소나 수의 배수, MAX_VUS=VUS, AUDIT=1을 요구합니다.
+  한 VU가 한 독자를 유지하고 실제 발급 독자가 VUS와 같아야 통과합니다.
   category 필터로 후보를 제한한 실험이므로 개인화 추천 모델의 효과를 입증하지 않습니다.
 - `SELECTION=rank`(기본): 원본 패턴의 클릭 횟수·클릭 위치를 현재 피드에 적용합니다.
   예를 들어 논리 목록의 세 번째 기사 클릭은 현재 피드의 세 번째 기사를 클릭합니다.
@@ -66,8 +67,8 @@ ACK는 DB 커밋에 대한 서버 응답입니다. 독립적인 PostgreSQL 행 �
 - 제공 목록은 백엔드가 결정합니다. 원본의 가상 기사 5개를 강제로 제공하거나 별도 served API로
   등록하지 않습니다. 피드가 20개라면 제공 기록도 20개입니다.
 - 실제 화면을 렌더링하거나 노출·스크롤·체류를 측정하지 않습니다. 현재 행동은 article_open만입니다.
-- 추천 모델의 호출 여부·모델 버전·기대 추천은 별도 검증 대상입니다. 피드 성공을 추론 성공으로
-  판정하지 않으며 결과의 inference_verified는 false입니다.
+- RECOMMEND_EVERY 옵션으로 같은 독자의 추천 응답을 관측할 수 있습니다. 피드 성공을
+  개인화 품질 검증으로 판정하지 않으며 결과의 inference_verified는 false입니다.
 
 ### 출처와 테스트 식별
 
@@ -130,6 +131,7 @@ k6 run --log-format raw --console-output 'data/k6-load-<고유 실행명>-audit.
 RATE는 **초당 방문 시작 수**이며 HTTP RPS가 아닙니다. 방문마다 독자 확인·세션·피드와
 0~여러 클릭 요청이 발생합니다. 요청 RPS와 지연은 k6의 실제 http_reqs/http_req_duration을 봅니다.
 MAX_VUS가 부족해 생긴 dropped_iterations는 서버 거절과 구분하며 0이 아니면 실패입니다.
+interest 모드는 독자 수를 고정하므로 MAX_VUS를 늘려 부족분을 숨길 수 없습니다.
 기본 판정은 check 전부 성공, 흐름 실패 0건, HTTP p95 5초 미만입니다.
 모든 ensure 실패는 즉시 전체 실행을 중단합니다. flow_failed의 rate==0은 결과 판정용이며
 오류 허용 예산이나 지연 중단 조건이 아닙니다. 이벤트 하나라도 최종 ACK를 확인하지 못하면
@@ -140,6 +142,7 @@ MAX_VUS가 부족해 생긴 dropped_iterations는 서버 거절과 구분하며 
 ## 관심사 행동 적재 예시
 
 기존 BASE_URL/PATTERNS/MAPPING/ALLOW_REMOTE_LOAD 설정 후 실행합니다.
+이 기능은 #75의 전송기 변경만 사용하며 #79의 시험 헤더·서버 배포·시험용 키를 요구하지 않습니다.
 아래는 독자 5명 × 20회이며 기본은 article_open만 전송합니다.
 실제 화면 노출·체류를 꾸며 기록하지 않습니다.
 VISIT_PAUSE_MS는 방문 간 대기, PAUSE_MS는 클릭 전 대기입니다. 쿠키는 실행 중에만 유지됩니다.
@@ -148,6 +151,7 @@ VISIT_PAUSE_MS는 방문 간 대기, PAUSE_MS는 클릭 전 대기입니다. 쿠
 $env:SELECTION='interest'
 $env:MODE='smoke'
 $env:VUS='5'
+$env:MAX_VUS='5'
 $env:VISITS='20'
 $env:AUDIT='1'
 $env:PAUSE_MS='1000'
@@ -173,6 +177,76 @@ audit의 like_intent/like_result/like_existing와 like 이벤트 ACK를 각각 �
 events_accepted는 좋아요 포함 시 article_open과 like 합계이며 클릭 수가 아닙니다.
 이전 2026-12-01 적재는 LIKE_EVERY=0이므로 클릭 140건에 좋아요가 포함되지 않았습니다.
 기존 실행의 쿠키를 보관하지 않아 이번 옵션으로 재실행하면 새 독자가 생성됩니다.
+
+### 고정 독자 100명과 초당 총 20회 방문
+
+```powershell
+$env:SELECTION='interest'
+$env:MODE='load'
+$env:VUS='100'
+$env:MAX_VUS='100'
+$env:RATE='20'
+$env:DURATION_SECONDS='120'
+$env:AUDIT='1'
+$env:LIKE_EVERY='3'
+$env:PAUSE_MS='200'
+$env:VISIT_PAUSE_MS='0'
+$env:RECOMMEND_EVERY='0' # 추천 관측을 켜려면 아래 설명 확인
+$env:SUMMARY_PATH='data/<고유 실행명>-summary.json'
+k6 run --log-format raw --console-output 'data/<고유 실행명>-audit.jsonl' scripts/logging-load/browser-flow.k6.js
+```
+
+기존 5개 페르소나에 실제 독자 20명씩 배정합니다. 독자별 1 VU 시나리오를 고정하고 첫 방문을
+50ms 간격으로 분산하며, 각 독자는 약 5초마다 방문합니다. 전체 목표는 초당 20회 방문 시작이며
+클릭·좋아요·추천 조회를 포함한 HTTP RPS는 이보다 큽니다. 120초는 방문 시작 구간이며
+마지막 요청은 gracefulStop 30초 범위 안에서 더 진행될 수 있습니다.
+k6의 종료 경계 스케줄링에 따라 총 방문 수가 목표 RATE×기간과 소폭 다를 수 있어 실제 summary를 기준으로 보고합니다.
+VUS는 최대 500, RATE는 최대 1000이고 DURATION_SECONDS×RATE가 VUS보다 작으면 거절합니다.
+모든 독자의 첫 방문이 가능하도록 한 주기 이상의 시간을 요구합니다.
+동일 독자의 요청이 다음 방문 시각까지 끝나지 않으면 방문이 누락되어 dropped_iterations로 실패합니다.
+서로 다른 독자로 자동 확장하거나 관심사를 변경하지 않습니다. load의 방문 후 기본 대기는 0이며,
+PAUSE_MS와 별도 VISIT_PAUSE_MS를 크게 잡으면 방문 누락을 유발할 수 있습니다.
+계획상 관심사별 비중은 같지만 오류·지연에 따른 실제 방문·클릭 수는 audit로 확인해야 합니다.
+
+### 동일 독자 추천 관측
+
+`RECOMMEND_EVERY=20`을 설정하면 독자마다 첫 행동 전에 baseline을 한 번 조회하고,
+20회 방문마다 after_activity를 조회합니다. `RECOMMEND_TOP_K`는 기본 10입니다.
+해당 독자가 20회 미만 방문하면 after_activity는 없으며, 보고서의 readers_with_after_activity로 관측 범위를 확인합니다.
+백엔드의 `POST /api/v1/news/feed`에 **`{"sort_by":"recommended"}`만 보내며 category/subcategory는 넣지 않습니다.**
+현재 VU의 동일 쿠키를 사용하고 추천 목록에서는 추가 클릭·좋아요를 생성하지 않습니다.
+추천 조회 자체의 served 기록과 HTTP 부하는 발생하므로 적재 전용 실행과 구분합니다.
+
+audit의 recommendation_snapshot에 다음을 보존합니다.
+
+- 실제 기사·순위·카테고리, 상위 K개 관심사 일치 비율
+- 이미 클릭한 기사 수, 아직 클릭하지 않은 관심사 기사 수
+- 응답에 존재하는 model_version·features_as_of·score(누락을 임의로 채우지 않음)
+- baseline/after_activity 구분과 독자 ID
+
+추천 API 오류나 잘못된 응답은 실행을 중단합니다. 유효한 빈 추천은 returned=0, 일치 비율=null로
+기록합니다. 카테고리가 누락된 경우도 일치 비율을 null로 두며 모델 정보가 없으면 미확인입니다.
+모델 버전이 보인다는 사실만으로 최신 클릭 피처 반영이나 fallback 미사용을 확정하지 않습니다.
+2026-12-01 확인한 backend main의 FeedItem/FeedResponse에는 model_version·score·features_as_of 필드가
+선언돼 있지 않습니다. 추천 내부 코드에 모델 정보가 있어도 공개 응답에서는 빠질 수 있으므로,
+현재 경로의 모델 확인은 미확인으로 남을 수 있습니다. 백엔드 응답 계약 확장 또는 서버 기록 대조가 필요합니다.
+계약 근거: [backend main](https://github.com/asac-news-rec/backend/blob/main/app/main.py),
+[추천 어댑터](https://github.com/asac-news-rec/backend/blob/main/app/recommendation.py).
+첫 방문 baseline은 같은 합성 독자의 행동 전 결과이며 별도의 신규 독자 대조군을 만드는 기능은 아닙니다.
+운영의 배치·피처 갱신 시간을 확인하고 실행 길이/관측 간격을 맞춰야 합니다. 즉시 추천이 달라진다고
+가정하지 않습니다. 예시 120초 실행은 5분 배치 반영을 기다리는 검증을 대신하지 않습니다.
+쿠키는 실행 종료 시 사라집니다. 이후 같은 독자로 재조회하는 영속 쿠키 저장 기능은 없습니다.
+
+독자별 기록과 전후 추천 비교를 파일로 정리하려면 다음을 실행합니다.
+
+```powershell
+node scripts/logging-load/summarize-interest.mjs data/<실행명>-audit.jsonl
+```
+
+`-readers.json`에 설정/실제 독자 수, 독자별 방문·수락 클릭·좋아요·서로 다른 기사 수와
+baseline/최신 추천 및 일치 비율 변화가 남습니다. 미확인 이벤트·잘린 audit·독자 변경을 보고하며,
+값이 높아졌다는 이유만으로 추천 품질 통과를 판정하지 않습니다. 이 보고서는 원본 audit와 함께
+로컬 보관하며, 독자 ID와 이벤트를 실제 이용자 데이터로 혼동하지 않도록 ML 담당자와 사용 범위를 맞춥니다.
 
 ## 로컬 검증
 

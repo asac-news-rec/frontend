@@ -8,6 +8,7 @@ import {spawn} from 'node:child_process';
 import {mkdtemp,writeFile,readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {createDevServer} from '../../.local/server/dev-http.js';
+import {interestReport} from '../../scripts/logging-load/interest-report.mjs';
 
 test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on collection outage',{skip:!process.env.K6_BIN,timeout:90000},async t=>{
  const root=resolve('.');
@@ -17,8 +18,9 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:[{reader_key:'r',origin_persona_id:'synthetic-tech'}],articles:[{article_key:'a'}]}));
  const listen=async server=>{server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(r=>server.close(r)));return `http://127.0.0.1:${server.address().port}`;};
  const token=randomUUID(),secret=randomUUID();let issued=0,lose=true,unavailable=false,duplicate=0;
- const offered=new Map(),actions=new Map(),feedReaders=[],likes=new Set();
- let likeRequests=0,likeFailure=false,alreadyLiked=false;
+ const offered=new Map(),actions=new Map(),feedReaders=[],likes=new Set(),interests=new Map();
+ const categories=['테크·과학','스포츠','문화','사회','건강'];
+ let likeRequests=0,likeFailure=false,alreadyLiked=false,recommendationEmpty=false,recommendationUnavailable=false;
  const sign=id=>createHmac('sha256',secret).update(id).digest('hex');
  const decode=req=>{const value=/news_reader=([^;]+)/.exec(req.headers.cookie||'')?.[1];if(!value)return null;const [id,sig]=value.split('.');return sign(id)===sig?id:null;};
  const reply=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
@@ -40,7 +42,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
   reply(res,200,{results});
  }));
  const backend=await listen(createServer(async(req,res)=>{
-  if(req.url==='/api/v1/category')return reply(res,200,{category_list:['테크·과학']});
+  if(req.url==='/api/v1/category')return reply(res,200,{category_list:categories});
   let id=decode(req);
   if(req.url==='/api/v1/user/anonymous'){
    if(!id){id=`019a0000-0000-7000-8000-${String(++issued).padStart(12,'0')}`;res.setHeader('Set-Cookie',`news_reader=${id}.${sign(id)}; Path=/; HttpOnly`);}
@@ -56,20 +58,28 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
   assert.equal(req.url,'/api/v1/news/feed');feedReaders.push(id);
   const chunks=[];for await(const c of req)chunks.push(c);
   const filters=JSON.parse(Buffer.concat(chunks).toString());
-  if(filters.category!==undefined)assert.equal(filters.category,'테크·과학');
-  reply(res,200,{request_id:randomUUID(),served_at:new Date().toISOString(),next_cursor:null,items:[{article_id:'fixture-article',category:'테크·과학',title:'기술 기사',impression_id:randomUUID(),position:1}]});
+  if(filters.category!==undefined){assert(categories.includes(filters.category));interests.set(id,filters.category);}
+  if(filters.sort_by==='recommended'){
+   assert.deepEqual(filters,{sort_by:'recommended'});
+   if(recommendationUnavailable)return reply(res,503,{});
+   if(recommendationEmpty)return reply(res,200,{request_id:randomUUID(),served_at:new Date().toISOString(),next_cursor:null,items:[]});
+  }
+  const category=filters.category??interests.get(id)??'스포츠';
+  reply(res,200,{request_id:randomUUID(),served_at:new Date().toISOString(),next_cursor:null,items:[{article_id:'fixture-article',category,title:'fixture 기사',impression_id:randomUUID(),position:1,...(filters.sort_by==='recommended'?{model_version:'fixture-model',score:0.5}: {})}]});
  }));
  const reserve=createServer();reserve.listen(0,'127.0.0.1');await once(reserve,'listening');const port=reserve.address().port;await new Promise(r=>reserve.close(r));
  const base=`http://127.0.0.1:${port}`;
  const web=createDevServer({root,origin:base,backendBaseUrl:backend,logging:{url:logging,token}});
  web.listen(port,'127.0.0.1');await once(web,'listening');t.after(()=>new Promise(r=>web.close(r)));
- const run=async(name,visits,mode='smoke',selection='rank',likeEvery='0')=>{
+ const run=async(name,visits,mode='smoke',selection='rank',likeEvery='0',overrides={})=>{
   const summary=resolve(dir,name+'.json');
-  const child=spawn(process.env.K6_BIN,['run','--quiet','scripts/logging-load/browser-flow.k6.js'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:selection==='interest'?'1':'2',VISITS:String(visits),MODE:mode,RATE:'2',DURATION_SECONDS:'2',MAX_VUS:'2',SELECTION:selection,LIKE_EVERY:likeEvery,PAUSE_MS:'0',VISIT_PAUSE_MS:'0',SUMMARY_PATH:summary,AUDIT:selection==='interest'?'1':'0',K6_NO_USAGE_REPORT:'true'},stdio:['ignore','pipe','pipe']});
+  const auditPath=resolve(dir,name+'-audit.jsonl');
+  const child=spawn(process.env.K6_BIN,['run','--quiet','--log-format','raw','--console-output',auditPath,'scripts/logging-load/browser-flow.k6.js'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:selection==='interest'?'1':'2',VISITS:String(visits),MODE:mode,RATE:'2',DURATION_SECONDS:'2',MAX_VUS:selection==='interest'?'1':'2',SELECTION:selection,LIKE_EVERY:likeEvery,RECOMMEND_EVERY:'0',PAUSE_MS:'0',VISIT_PAUSE_MS:'0',SUMMARY_PATH:summary,AUDIT:selection==='interest'?'1':'0',K6_NO_USAGE_REPORT:'true',...overrides},stdio:['ignore','pipe','pipe']});
   let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
   const kill=setTimeout(()=>child.kill(),45000);const [code]=await once(child,'close');clearTimeout(kill);
   const result=await readFile(summary,'utf8').catch(()=>{throw new Error(`k6 exited ${code}: ${output}`);});
-  return {code,output,summary:JSON.parse(result)};
+  const audit=(await readFile(auditPath,'utf8')).split(/\r?\n/).filter(Boolean).map(JSON.parse);
+  return {code,output,audit,summary:JSON.parse(result)};
  };
  const good=await run('success',2);assert.equal(good.code,0,good.output);
  assert.equal(issued,2);assert.equal(offered.size,4);assert.equal(actions.size,4);assert.equal(duplicate,1);
@@ -83,7 +93,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  assert.equal(interest.code,0,interest.output);
  assert.equal(interest.summary.metrics.completed_visits.values.count,4);
  assert.equal(interest.summary.metrics.events_accepted.values.count,4);
- assert.match(interest.output,/interest_selection/);
+ assert(interest.audit.some(r=>r.kind==='interest_selection'));
  assert.equal(interest.summary.inference_verified,false);
  const withLikes=await run('likes',4,'smoke','interest','1');
  assert.equal(withLikes.code,0,withLikes.output);
@@ -91,16 +101,52 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  assert.equal(withLikes.summary.metrics.likes_changed.values.count,1);
  assert.equal(withLikes.summary.metrics.events_accepted.values.count,5);
  assert.equal([...actions.values()].filter(e=>e.event_type==='like').length,1);
+ const personaIds=['synthetic-tech','synthetic-sports','synthetic-culture','synthetic-society','synthetic-lifestyle'];
+ await writeFile(patterns,JSON.stringify({metadata:{run_id:'fixture'},sessions:personaIds.map((_,i)=>({session_key:'s'+i,reader_key:'r'+i,offered_article_keys:['a'],clicks:[{article_key:'a'}]}))}));
+ await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:personaIds.map((origin_persona_id,i)=>({reader_key:'r'+i,origin_persona_id})),articles:[{article_key:'a'}]}));
+ const cohort=await run('cohort-load',1,'load','interest','1',{VUS:'100',MAX_VUS:'100',RATE:'20',DURATION_SECONDS:'10',RECOMMEND_EVERY:'2'});
+ assert.equal(cohort.code,0,cohort.output);
+ const bindings=cohort.audit.filter(r=>r.kind==='reader_binding');
+ assert.equal(new Set(bindings.map(r=>r.reader_id)).size,100);
+ assert.equal(cohort.summary.metrics.issued_readers.values.count,100);
+ for(const persona of personaIds)assert.equal(new Set(bindings.filter(r=>r.persona===persona).map(r=>r.reader_id)).size,20);
+ for(let slot=0;slot<100;slot++){
+  const visits=bindings.filter(r=>r.reader_slot===slot);
+  assert(visits.length>=2);assert.equal(new Set(visits.map(r=>r.reader_id)).size,1);
+ }
+ const probes=cohort.audit.filter(r=>r.kind==='recommendation_snapshot');
+ assert.equal(probes.filter(r=>r.phase==='baseline').length,100);
+ assert.equal(probes.filter(r=>r.phase==='after_activity').length,100);
+ assert(probes.every(r=>r.filter.sort_by==='recommended'&&r.filter.category===undefined&&r.model_metadata_present));
+ assert(probes.filter(r=>r.phase==='after_activity').every(r=>r.interest_match_ratio===1));
+ assert.equal(cohort.summary.metrics.likes_changed.values.count,100);
+ const cohortReport=await interestReport(cohort.audit);
+ assert.equal(cohortReport.all_configured_readers_observed,true);assert.equal(cohortReport.identity_conflicts,0);
+ assert.equal(cohortReport.unacknowledged_events,0);assert.equal(cohortReport.totals.likes,100);
+ assert(cohortReport.totals.visits_completed>=200);assert.equal(cohortReport.inference_verified,false);
+ const confirmedLikes=[...actions.values()].filter(e=>e.event_type==='like').length;
+ // Restore the original one-person fixture for outage/no-op tests below.
+ await writeFile(patterns,JSON.stringify({metadata:{run_id:'fixture'},sessions:[{session_key:'s',reader_key:'r',offered_article_keys:['a'],clicks:[{article_key:'a'}]}]}));
+ await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:[{reader_key:'r',origin_persona_id:'synthetic-tech'}],articles:[{article_key:'a'}]}));
+ recommendationEmpty=true;
+ const emptyRecommendation=await run('empty-recommendation',1,'smoke','interest','0',{RECOMMEND_EVERY:'1'});
+ assert.equal(emptyRecommendation.code,0,emptyRecommendation.output);
+ assert(emptyRecommendation.audit.filter(r=>r.kind==='recommendation_snapshot').every(r=>r.returned===0&&r.interest_match_ratio===null));
+ recommendationEmpty=false;recommendationUnavailable=true;
+ const beforeRecommendationFailure=actions.size;
+ const failedRecommendation=await run('recommendation-outage',1,'smoke','interest','0',{RECOMMEND_EVERY:'1'});
+ assert.notEqual(failedRecommendation.code,0);assert.equal(actions.size,beforeRecommendationFailure);
+ recommendationUnavailable=false;
  alreadyLiked=true;
  const existingLike=await run('like-already-set',2,'smoke','interest','1');
  assert.equal(existingLike.code,0,existingLike.output);
  assert.equal(existingLike.summary.metrics.likes_already_set.values.count,1);
  assert.equal(existingLike.summary.metrics.events_accepted.values.count,2);
- assert.equal([...actions.values()].filter(e=>e.event_type==='like').length,1);
+ assert.equal([...actions.values()].filter(e=>e.event_type==='like').length,confirmedLikes);
  likeFailure=true;
  const failedLike=await run('like-failure',1,'smoke','interest','1');
  assert.notEqual(failedLike.code,0);
- assert.equal([...actions.values()].filter(e=>e.event_type==='like').length,1);
+ assert.equal([...actions.values()].filter(e=>e.event_type==='like').length,confirmedLikes);
  unavailable=true;const before=actions.size;const bad=await run('outage',1);
  assert.notEqual(bad.code,0);assert.equal(actions.size,before);
  assert.equal(bad.summary.database_verified,false);
