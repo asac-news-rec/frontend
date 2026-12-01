@@ -19,7 +19,8 @@ from .store import Store, partition
 
 INTAKE_LOCK = 2700101
 EXPORT_LOCK = 2700102
-EXPORT_PREPARE_BATCH_SIZE = 500
+PREPARE_LOCK = 2700104
+PRUNE_BATCH_SIZE = 500
 logger = logging.getLogger(__name__)
 
 
@@ -104,7 +105,7 @@ class PostgresStore(Store):
             self.connection.execute((Path(__file__).parent / "postgres.sql").read_text(encoding="utf-8"))
 
     @contextmanager
-    def transaction(self, *, timings=None):
+    def transaction(self, *, timings=None, shared=False):
         started = time.perf_counter()
         with self.lock:
             if self.connection.closed or self.connection.broken:
@@ -115,7 +116,8 @@ class PostgresStore(Store):
                 self.db = Database(self.connection)
             with self.connection.transaction():
                 try:
-                    self.connection.execute("SELECT pg_advisory_xact_lock(%s)", (INTAKE_LOCK,))
+                    self.connection.execute("SELECT pg_advisory_xact_lock_shared(%s)" if shared else
+                                            "SELECT pg_advisory_xact_lock(%s)", (INTAKE_LOCK,))
                 finally:
                     if timings is not None:
                         timings["wait_ms"] = (time.perf_counter() - started) * 1000
@@ -129,86 +131,94 @@ class PostgresStore(Store):
                                        (acquired - started) * 1000,
                                        (time.perf_counter() - acquired) * 1000)
 
-    def prepare_exports(self, interval=None, interval_path=None):
-        # Keep the export session lease (when called by Exporter), but release the
-        # intake gate after each page so queued intake/deletion transactions run.
-        # Advance over raw candidates, including excluded/already exported rows.
-        for stream in ("served", "actions"):
-            after = ""
-            while True:
-                rows = self._prepare_export_batch(stream, after, interval, interval_path)
-                if not rows:
-                    break
-                after = rows[-1]["record_id"]
-                if len(rows) < EXPORT_PREPARE_BATCH_SIZE:
-                    break
+    def counts(self):
+        return postgres_counts(self.db)
 
-    def _prepare_export_batch(self, stream, after, interval, interval_path):
+    def prepare_exports(self, interval=None, interval_path=None):
+        # Drain receipts once before selecting a closed Airflow interval.
+        with self.transaction():
+            pass
         started = time.perf_counter()
         timings, count, jobs, failed = {"wait_ms": 0}, 0, 0, True
-        # Limit the raw PK page before eligibility filters. A sparse interval or
-        # mostly exported inbox must not scan the whole inbox under one gate.
-        table, key, stamp = (("served_records", "impression_id", "served_at") if stream == "served"
-                             else ("action_records", "event_id", "event_time"))
         try:
-            with self.transaction(timings=timings):
-                rows = self.connection.execute(f"""
-                    SELECT *, %s AS stream, {key} AS record_id, {stamp} AS time
-                    FROM {table} WHERE {key}>%s
-                    ORDER BY {key} LIMIT %s
-                    """, (stream, after, EXPORT_PREPARE_BATCH_SIZE)).fetchall()
-                count = len(rows)
-                eligible = [r for r in rows if not interval or interval[0] <= r["received_at"] < interval[1]]
-                if stream == "actions" and eligible:
-                    owners = self.get_many("served_records", "impression_id", (r["impression_id"] for r in eligible))
-                    for row in eligible:
-                        row["reader_id"] = owners[row["impression_id"]]["reader_id"]
-                revoked = self.get_many("revoked_users", "reader_id", (r["reader_id"] for r in eligible))
-                members = {r["record_id"] for r in self.connection.execute(
-                    "SELECT record_id FROM export_members WHERE stream=%s AND record_id=ANY(%s)",
-                    (stream, [r["record_id"] for r in eligible]))} if eligible else set()
-                groups = {}
-                for row in eligible:
-                    if row["reader_id"] in revoked or row["record_id"] in members:
-                        continue
-                    groups.setdefault((stream, row["reader_id"], interval_path or partition(row["time"])), []).append(row)
-                jobs = self._insert_export_groups(groups, interval_path)
+            with self.transaction(timings=timings, shared=True):
+                self.connection.execute("SELECT pg_advisory_xact_lock(%s)", (PREPARE_LOCK,))
+                for stream, table, key, stamp in (
+                    ("served", "served_records", "impression_id", "served_at"),
+                    ("actions", "action_records", "event_id", "event_time"),
+                ):
+                    owner = "r.reader_id" if stream == "served" else "s.reader_id"
+                    join = "" if stream == "served" else "JOIN served_records s USING(impression_id)"
+                    window = "AND r.received_at >= %s AND r.received_at < %s" if interval else ""
+                    # A server-side cursor streams a single interval SELECT. Its
+                    # network fetch size is unrelated to file or transaction size.
+                    with self.connection.cursor(name="export_candidates") as cursor:
+                        cursor.execute(f"""
+                            SELECT r.*, {owner} AS reader_id, r.{key} AS record_id,
+                                   r.{stamp} AS time
+                            FROM {table} r {join}
+                            WHERE NOT EXISTS (SELECT 1 FROM export_members m
+                                WHERE m.stream=%s AND m.record_id=r.{key})
+                            AND NOT EXISTS (SELECT 1 FROM revoked_users u
+                                WHERE u.reader_id={owner}) {window}
+                            ORDER BY {owner}, r.{stamp}, r.{key}
+                            """, (stream, *(interval or ())))
+                        group, records = None, []
+                        for row in cursor:
+                            current = (stream, row["reader_id"], interval_path or partition(row["time"]))
+                            if records and (current != group or len(records) == 1000):
+                                jobs += self._insert_export_groups({group: records}, interval_path)
+                                records = []
+                            group = current
+                            records.append(row)
+                            count += 1
+                        if records:
+                            jobs += self._insert_export_groups({group: records}, interval_path)
             failed = False
-            return rows
         finally:
             total = (time.perf_counter() - started) * 1000
             log = logger.warning if failed or total >= 500 else logger.info
-            log("logging_export_prepare_batch stream=%s rows=%d jobs=%d total_ms=%d wait_ms=%d work_ms=%d failed=%s",
-                        stream, count, jobs, total, timings["wait_ms"], max(0, total - timings["wait_ms"]), failed)
+            log("logging_export_prepare_interval rows=%d jobs=%d total_ms=%d wait_ms=%d work_ms=%d failed=%s",
+                count, jobs, total, timings["wait_ms"], max(0, total - timings["wait_ms"]), failed)
 
     def prune_exported_records(self):
         cutoff = iso(self.now() - 24 * 60 * 60 * 1000)
-        with self.export_lock(wait=True), self.transaction():
+        with self.export_lock(wait=True):
             counts = {}
-            # Served rows are still needed to join and authorize remaining actions.
+            # Keep the exclusive gate for FK/capacity safety, but release it after
+            # each bounded DELETE rather than holding it for the entire backlog.
             streams = (
                 ("actions", "action_records", "event_id", "event_time", ""),
                 ("served", "served_records", "impression_id", "served_at",
                  "AND NOT EXISTS (SELECT 1 FROM action_records a WHERE a.impression_id=r.impression_id)"),
             )
             for stream, table, key, occurred_at, dependency in streams:
-                result = self.connection.execute(f"""
-                    WITH removed AS (
-                        DELETE FROM {table} r
-                        WHERE r.received_at < %s AND r.{occurred_at} < %s
-                        AND EXISTS (
-                            SELECT 1 FROM export_members m JOIN export_jobs j USING (job_id)
+                counts[stream] = 0
+                while True:
+                    with self.transaction():
+                        result = self.connection.execute(f"""
+                            WITH candidates AS MATERIALIZED (
+                                SELECT r.{key} FROM {table} r
+                                WHERE r.received_at < %s AND r.{occurred_at} < %s
+                                AND EXISTS (
+                                    SELECT 1 FROM export_members m JOIN export_jobs j USING (job_id)
+                                    WHERE m.stream=%s AND m.record_id=r.{key}
+                                    AND j.status='uploaded' AND j.storage_receipt->>'generation' IS NOT NULL
+                                ) {dependency}
+                                ORDER BY r.received_at, r.{key} LIMIT %s
+                            ), removed AS (
+                                DELETE FROM {table} r USING candidates c WHERE r.{key}=c.{key}
+                                RETURNING r.{key}
+                            )
+                            DELETE FROM export_members m USING removed r
                             WHERE m.stream=%s AND m.record_id=r.{key}
-                            AND j.status='uploaded' AND j.storage_receipt->>'generation' IS NOT NULL
-                        )
-                        {dependency}
-                        RETURNING r.{key}
-                    )
-                    DELETE FROM export_members m USING removed r
-                    WHERE m.stream=%s AND m.record_id=r.{key}
-                    """, (cutoff, cutoff, stream, stream))
-                counts[stream] = result.rowcount
-            # Keep object names and receipts so delete-user can still remove GCS objects.
+                            """, (cutoff, cutoff, stream, PRUNE_BATCH_SIZE, stream))
+                        removed = result.rowcount
+                    counts[stream] += removed
+                    if removed < PRUNE_BATCH_SIZE:
+                        break
+            # Metadata-only cleanup does not need to stop intake. Keep receipts
+            # and names so user deletion still removes the previously stored files.
             self.connection.execute("""
                 UPDATE export_jobs j SET content=''
                 WHERE j.status='uploaded' AND j.content<>''
@@ -269,3 +279,10 @@ class PostgresStore(Store):
                 for name in (job["object_name"], f"manifests/{job['job_id']}.json"):
                     self.connection.execute("INSERT INTO deletion_targets VALUES(%s,%s) ON CONFLICT DO NOTHING", (reader, name))
             return jobs
+
+
+def postgres_counts(db):
+    row = db.execute("SELECT served, actions FROM inbox_counts WHERE singleton=TRUE").fetchone()
+    if row is None:
+        raise RuntimeError("POSTGRES_COUNTER_NOT_INITIALIZED")
+    return {"served": row["served"], "actions": row["actions"]}
