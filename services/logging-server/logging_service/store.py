@@ -156,6 +156,10 @@ class Store:
                         continue
                     if owner["reader_id"] != reader:
                         raise InputError("IMPRESSION_FORBIDDEN")
+                    # Inherit trusted served context; clients cannot self-label actions.
+                    offered = json.loads(owner["canonical_json"])
+                    if "test_run_id" in offered:
+                        record.update(test_run_id=offered["test_run_id"], test_purpose=offered["test_purpose"])
                     raw, hashed = canonical(record)
                     old = existing.get(record["event_id"])
                     if old and (old["canonical_hash"] != hashed or old["source"] != source or old["measurement_version"] != "stationary-visible-v1"):

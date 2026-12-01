@@ -16,7 +16,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  await writeFile(patterns,JSON.stringify({metadata:{run_id:'fixture'},sessions:[{session_key:'s',reader_key:'r',offered_article_keys:['a'],clicks:[{article_key:'a'}]}]}));
  await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:[{reader_key:'r',origin_persona_id:'synthetic-tech'}],articles:[{article_key:'a'}]}));
  const listen=async server=>{server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(r=>server.close(r)));return `http://127.0.0.1:${server.address().port}`;};
- const token=randomUUID(),secret=randomUUID();let issued=0,lose=true,unavailable=false,duplicate=0;
+ const token=randomUUID(),secret=randomUUID(),testToken=randomUUID();let issued=0,lose=true,unavailable=false,duplicate=0;
  const offered=new Map(),actions=new Map(),feedReaders=[],likes=new Set();
  let likeRequests=0,likeFailure=false,alreadyLiked=false;
  const sign=id=>createHmac('sha256',secret).update(id).digest('hex');
@@ -27,7 +27,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
   const chunks=[];for await(const c of req)chunks.push(c);const body=JSON.parse(Buffer.concat(chunks));
   if(req.url==='/internal/served'){
    if(unavailable)return reply(res,503,{});
-   for(const row of body.records)offered.set(row.impression_id,row);
+   for(const row of body.records){assert.equal(typeof row.test_run_id,'string');assert.equal(row.test_purpose,'load_test');offered.set(row.impression_id,row);}
    return reply(res,200,{results:body.records.map(r=>({impression_id:r.impression_id,status:'accepted'}))});
   }
   assert.equal(req.url,'/events');assert.equal(req.headers['x-news-source'],'browser');
@@ -61,20 +61,27 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  }));
  const reserve=createServer();reserve.listen(0,'127.0.0.1');await once(reserve,'listening');const port=reserve.address().port;await new Promise(r=>reserve.close(r));
  const base=`http://127.0.0.1:${port}`;
- const web=createDevServer({root,origin:base,backendBaseUrl:backend,logging:{url:logging,token}});
+ const web=createDevServer({root,origin:base,backendBaseUrl:backend,logging:{url:logging,token,testToken}});
  web.listen(port,'127.0.0.1');await once(web,'listening');t.after(()=>new Promise(r=>web.close(r)));
- const run=async(name,visits,mode='smoke',selection='rank',likeEvery='0')=>{
-  const summary=resolve(dir,name+'.json');
-  const child=spawn(process.env.K6_BIN,['run','--quiet','scripts/logging-load/browser-flow.k6.js'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:selection==='interest'?'1':'2',VISITS:String(visits),MODE:mode,RATE:'2',DURATION_SECONDS:'2',MAX_VUS:'2',SELECTION:selection,LIKE_EVERY:likeEvery,PAUSE_MS:'0',VISIT_PAUSE_MS:'0',SUMMARY_PATH:summary,AUDIT:selection==='interest'?'1':'0',K6_NO_USAGE_REPORT:'true'},stdio:['ignore','pipe','pipe']});
+ const run=async(name,visits,mode='smoke',selection='rank',likeEvery='0',runnerToken=testToken)=>{
+  const summary=resolve(dir,name+'-summary.json');
+  const child=spawn(process.execPath,['scripts/logging-load/run.mjs'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:selection==='interest'?'1':'2',VISITS:String(visits),MODE:mode,RATE:'2',DURATION_SECONDS:'2',MAX_VUS:'2',SELECTION:selection,LIKE_EVERY:likeEvery,PAUSE_MS:'0',VISIT_PAUSE_MS:'0',TEST_OUTPUT_PREFIX:resolve(dir,name),TEST_RUN_ID:name,TEST_PURPOSE:'load_test',LOGGING_TEST_TOKEN:runnerToken,K6_NO_USAGE_REPORT:'true'},stdio:['ignore','pipe','pipe']});
   let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
   const kill=setTimeout(()=>child.kill(),45000);const [code]=await once(child,'close');clearTimeout(kill);
   const result=await readFile(summary,'utf8').catch(()=>{throw new Error(`k6 exited ${code}: ${output}`);});
-  return {code,output,summary:JSON.parse(result)};
+  const exclusion=JSON.parse(await readFile(resolve(dir,name+'-exclusions.json'),'utf8'));
+  const audit=await readFile(resolve(dir,name+'-audit.jsonl'),'utf8');
+  assert.equal(exclusion.test_run_id,name);assert.equal(exclusion.malformed_audit_lines,0);
+  return {code,output,audit,exclusion,summary:JSON.parse(result)};
  };
+ const unauthorized=await run('unauthorized',1,'smoke','rank','0',randomUUID());
+ assert.notEqual(unauthorized.code,0);assert.equal(issued,0);assert.equal(unauthorized.exclusion.reader_ids.length,0);
+ assert.equal(unauthorized.exclusion.completed,false);
  const good=await run('success',2);assert.equal(good.code,0,good.output);
  assert.equal(issued,2);assert.equal(offered.size,4);assert.equal(actions.size,4);assert.equal(duplicate,1);
  assert.equal(new Set(feedReaders).size,2);assert.equal(good.summary.metrics.completed_visits.values.count,4);
  assert.equal(good.summary.metrics.events_duplicate.values.count,1);
+ assert.equal(good.exclusion.reader_ids.length,2);assert.equal(good.exclusion.event_ids.length,4);assert.equal(good.exclusion.impression_ids.length,4);
  const load=await run('arrival-rate',1,'load');assert.equal(load.code,0,load.output);
  const arrivals=load.summary.metrics.completed_visits.values.count;
  assert(arrivals>=4&&arrivals<=5); // A visit on the duration boundary is scheduler-dependent.
@@ -83,7 +90,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  assert.equal(interest.code,0,interest.output);
  assert.equal(interest.summary.metrics.completed_visits.values.count,4);
  assert.equal(interest.summary.metrics.events_accepted.values.count,4);
- assert.match(interest.output,/interest_selection/);
+ assert.match(interest.audit,/interest_selection/);
  assert.equal(interest.summary.inference_verified,false);
  const withLikes=await run('likes',4,'smoke','interest','1');
  assert.equal(withLikes.code,0,withLikes.output);
@@ -100,6 +107,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  likeFailure=true;
  const failedLike=await run('like-failure',1,'smoke','interest','1');
  assert.notEqual(failedLike.code,0);
+ assert.equal(failedLike.exclusion.completed,false);assert.equal(failedLike.exclusion.reader_ids.length,1);assert.equal(failedLike.exclusion.event_ids.length,1);
  assert.equal([...actions.values()].filter(e=>e.event_type==='like').length,1);
  unavailable=true;const before=actions.size;const bad=await run('outage',1);
  assert.notEqual(bad.code,0);assert.equal(actions.size,before);
