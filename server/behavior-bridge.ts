@@ -2,16 +2,18 @@ import {CollectionError} from './collection-error.js';
 import {createHmac,timingSafeEqual} from 'node:crypto';
 import type {IncomingMessage,ServerResponse} from 'node:http';
 import {newsReaderCookie} from './backend-proxy.js';
+import {readTestContext,type TestContext} from './test-context.js';
 
 import {createLoggingSender,type LoggingConfig} from './logging-client.js';
 export type {LoggingConfig} from './logging-client.js';
-interface Session {readerId:string;expires:number}
+interface Session {readerId:string;expires:number;test?:TestContext}
 export function createBehaviorBridge(origin:string,backendUrl:string|undefined,config?:LoggingConfig){
  if(config&&config.token.length<24)throw new Error('LOGGING_TOKEN_MIN_24_CHARS');
+ if(config?.testToken&&(config.testToken.length<32||config.testToken===config.token))throw new Error('SEPARATE_TEST_TOKEN_MIN_32_CHARS');
  const proofName='news_behavior_reader';
  const sign=(payload:string,name:string,readerCookie='')=>createHmac('sha256',config!.token).update(name+'\0'+payload+(readerCookie?'\0'+readerCookie:'')).digest('base64url');
- const cookie=(name:string,readerId:string,readerCookie='')=>{
-  const payload=Buffer.from(JSON.stringify({readerId,expires:Date.now()+30*86400000})).toString('base64url');
+ const cookie=(name:string,readerId:string,readerCookie='',test?:TestContext)=>{
+  const payload=Buffer.from(JSON.stringify({readerId,expires:Date.now()+30*86400000,...(test?{test}:{})})).toString('base64url');
   return `${name}=${payload}.${sign(payload,name,readerCookie)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000${new URL(origin).protocol==='https:'?'; Secure':''}`;
  };
  const current=(req:IncomingMessage,name='news_behavior')=>{
@@ -31,7 +33,9 @@ export function createBehaviorBridge(origin:string,backendUrl:string|undefined,c
   onReaderIssued(req:IncomingMessage,res:ServerResponse,payload:unknown,readerCookie:string|undefined){
    if(!config||!readerCookie||req.headers.origin!==origin)return;
    const reader=(payload as {reader_id?:unknown})?.reader_id;
-   if(typeof reader==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(reader))res.appendHeader('Set-Cookie',cookie(proofName,reader,readerCookie));
+   const supplied=readTestContext(req,config.testToken),old=current(req,proofName)?.test;
+   if(old&&supplied&&JSON.stringify(old)!==JSON.stringify(supplied))throw new Error('TEST_CONTEXT_CHANGED');
+   if(typeof reader==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(reader))res.appendHeader('Set-Cookie',cookie(proofName,reader,readerCookie,supplied??old));
   },
   async onFeed(req:IncomingMessage,payload:unknown){
    if(!config)return;
@@ -45,6 +49,7 @@ export function createBehaviorBridge(origin:string,backendUrl:string|undefined,c
    if(feed.reader_id!==undefined&&feed.reader_id!==session.readerId)throw new CollectionError('FEED_READER_MISMATCH');
    const records=feed.items.map(item=>({
     request_id:feed.request_id,served_at:feed.served_at,reader_id:session.readerId,
+    ...session.test,
     article_id:item.article_id,impression_id:item.impression_id,position:item.position,
     score:item.score,
     model_version:item.model_version===undefined?feed.model_version:item.model_version,
@@ -66,6 +71,10 @@ export function createBehaviorBridge(origin:string,backendUrl:string|undefined,c
    if(!config)return reply(404,{error:'LOGGING_DISABLED'});
    if(req.method!=='POST')return reply(405,{error:'METHOD_NOT_ALLOWED'});
    if(req.headers.origin!==origin)return reply(403,{error:'ORIGIN_REJECTED'});
+   if(pathname==='/api/behavior/test-check'){
+    try{const test=readTestContext(req,config.testToken);return test?reply(200,{test_context:test,marking_version:1}):reply(403,{error:'TEST_AUTH_REQUIRED'});}
+    catch{return reply(403,{error:'TEST_AUTH_REQUIRED'});}
+   }
    if(pathname==='/api/behavior/session'){
     if(req.headers['content-type']?.split(';')[0]!=='application/json')return reply(415,{error:'JSON_REQUIRED'});
     const chunks:Buffer[]=[];let size=0;

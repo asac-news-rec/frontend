@@ -1,5 +1,5 @@
 import {CollectionError} from './collection-error.js';
-export interface LoggingConfig {url:string;token:string;audience?:string}
+export interface LoggingConfig {url:string;token:string;audience?:string;testToken?:string}
 
 // Server-only client. Cloud Run IAM and application Bearer authentication use
 // separate headers; neither token is accepted from or returned to a browser.

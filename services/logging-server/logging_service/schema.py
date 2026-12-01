@@ -67,7 +67,7 @@ def envelope(body, key):
 
 def served(value, now):
     shape(value, ["request_id", "impression_id", "reader_id", "article_id", "position", "served_at",
-                  "score", "model_version", "features_as_of"])
+                  "score", "model_version", "features_as_of", "test_run_id", "test_purpose"])
     result = {key: identifier(value.get(key)) for key in ["request_id", "impression_id", "reader_id", "article_id"]}
     position = value.get("position")
     if type(position) is not int or not 1 <= position <= 9007199254740991:
@@ -90,6 +90,11 @@ def served(value, now):
                 raise InputError("INVALID_TIME")
             timestamp(re.sub(r"(\.\d{3})\d{1,3}(?=Z|[+-])", r"\1", as_of))
         result["features_as_of"] = as_of
+    if "test_run_id" in value or "test_purpose" in value:
+        run, purpose = value.get("test_run_id"), value.get("test_purpose")
+        if not isinstance(run, str) or not re.fullmatch(r"[-a-zA-Z0-9_]{1,80}", run) or purpose not in ("load_test", "recommendation_validation"):
+            raise InputError("INVALID_TEST_CONTEXT")
+        result.update(test_run_id=run, test_purpose=purpose)
     return result
 
 

@@ -13,6 +13,7 @@
 
 ## 요청 순서와 성공 의미
 
+0. POST `/api/behavior/test-check`: 별도 시험 키와 run/purpose 확인. 미지원 서버·인증 실패는 독자 생성 전 중단.
 1. GET `/api/behavior/status`: enabled=true 확인. 꺼져 있으면 실행 중단.
 2. POST `/api/v1/user/anonymous`: 각 VU의 쿠키 저장소로 UUID7 독자 발급.
 3. POST `/api/behavior/session`: 발급받은 reader_id와 서버 서명 쿠키로 수집 세션 생성.
@@ -65,20 +66,32 @@ ACK는 DB 커밋에 대한 서버 응답입니다. 독립적인 PostgreSQL 행 �
   해당 기사가 현재 피드에 없으면 실패하며 다른 기사로 자동 대체하지 않습니다.
 - 제공 목록은 백엔드가 결정합니다. 원본의 가상 기사 5개를 강제로 제공하거나 별도 served API로
   등록하지 않습니다. 피드가 20개라면 제공 기록도 20개입니다.
-- 실제 화면을 렌더링하거나 노출·스크롤·체류를 측정하지 않습니다. 현재 행동은 article_open만입니다.
+- 실제 화면을 렌더링하거나 노출·스크롤·체류를 측정하지 않습니다. 기본은 article_open이며 LIKE_EVERY 옵션으로 좋아요를 추가합니다.
 - 추천 모델의 호출 여부·모델 버전·기대 추천은 별도 검증 대상입니다. 피드 성공을 추론 성공으로
   판정하지 않으며 결과의 inference_verified는 false입니다.
 
 ### 출처와 테스트 식별
 
-일반 화면 게이트웨이는 source를 **browser로 고정**합니다. k6가 simulator 헤더나 임의 reader_id를
-넣어 이를 바꾸지 않습니다. 따라서 테스트 데이터 분리는 별도 실행 로그의 run_id 및 발급된
-reader_id/event_id로 해야 합니다. 이 경로의 source=browser는 실제 사람이 사용했다는 증거가 아닙니다.
+일반 화면 게이트웨이는 source를 **browser로 고정**합니다. 이는 실제 사람이 사용했다는 증거가 아닙니다.
+이 변경 배포 후에는 별도 `test_run_id`와 `test_purpose`로 시험을 구분합니다.
+`LOGGING_TEST_TOKEN`은 게이트웨이와 실행기에만 설정하는 별도 32자 이상 키이며 LOGGING_TOKEN과 달라야 합니다.
+키를 코드·audit·공개 댓글에 남기지 않습니다. 프록시는 시험 헤더를 백엔드로 전달하지 않습니다.
+게이트웨이가 X-News-Test-Token을 검증한 뒤 시험 정보를 서명된 독자 증명 쿠키에 넣습니다.
+같은 증명 쿠키에서 시험 정보를 변경하면 거절하고 헤더가 빠져도 기존 표시는 유지합니다.
+served 원본에 표시를 기록하고 actions는 자신의 impression에서 표시를 상속합니다.
+클라이언트가 action 본문에 시험 필드를 직접 넣으면 거절합니다.
+`test_purpose`는 `load_test` 또는 `recommendation_validation`이며 둘 다 합성 데이터입니다.
 부하 측정용 실험의 ID는 실제 이용자 학습·분석에서 구분할 목록으로 활용합니다.
 관심사 적재는 합성 독자의 피처·추론 검증에 사용할 수 있지만 실제 사용자 데이터로 간주하지 않습니다.
 별도 manifest에 목적과 독자·이벤트 ID를 보존하고, 학습 포함/제외를 자동 변경하지 않습니다.
-`AUDIT=1`은 쿠키·토큰 없이 독자 연결, 제공 기록, 전송 의도와 최종 ACK를 JSON 메시지로 남깁니다.
-`--log-format raw --console-output data/<실행명>-audit.jsonl`과 함께 사용합니다.
+실행 래퍼가 AUDIT=1을 강제하여 쿠키·토큰 없이 독자 연결, 제공 기록, 전송 의도와 최종 ACK를 남깁니다.
+종료 시 `<prefix>-exclusions.json`에 reader_ids/event_ids/impression_ids를 중복 제거해 생성합니다.
+미수락 event_intent와 클릭 없는 독자도 포함합니다. 제외 규칙 자체를 학습 쿼리에 적용하거나 Slack에 자동 전송하지는 않습니다.
+시작 전에 manifest와 빈 제외 목록을 먼저 쓰고 k6의 실패·중단에도 audit에서 목록을 갱신합니다.
+OS 강제 종료·전원 중단으로 래퍼의 종료 처리가 불가능하면 아래 명령으로 복구합니다.
+`node scripts/logging-load/rebuild-exclusions.mjs data/<prefix>-audit.jsonl`
+복구 파일은 `-exclusions-recovered.json`으로 별도 생성하며 잘린 audit 행 수도 기록합니다.
+응답 유실로 audit에 없는 served 행은 ID 목록에 없을 수 있으므로 서버의 test_run_id도 함께 사용합니다.
 고유한 파일명을 쓰고 이전 실행 결과를 덮어쓰지 않습니다. 원본 식별자는 공개 이슈·PR에 붙이지 않습니다.
 
 reader_key는 페르소나/패턴 그룹 키이며 실제 독자 식별자가 아닙니다. VU 수가 그룹 수를 넘으면
@@ -106,9 +119,10 @@ $env:SELECTION='rank'
 $env:MODE='smoke'
 $env:VUS='1'
 $env:VISITS='2'
-$env:AUDIT='1'
-$env:SUMMARY_PATH='data/k6-smoke-<고유 실행명>.json'
-k6 run --log-format raw --console-output 'data/k6-smoke-<고유 실행명>-audit.jsonl' scripts/logging-load/browser-flow.k6.js
+# LOGGING_TEST_TOKEN은 사전에 안전한 로컬 환경으로 주입합니다.
+$env:TEST_PURPOSE='load_test'
+$env:TEST_OUTPUT_PREFIX='data/k6-smoke-<고유 실행명>'
+node scripts/logging-load/run.mjs
 ```
 
 첫 실행은 1명·2회로 쿠키 재사용을 확인합니다. 원본 30세션을 순회하려면 VUS=5, VISITS=6입니다.
@@ -123,8 +137,8 @@ $env:RATE='1'
 $env:DURATION_SECONDS='30'
 $env:VUS='5'
 $env:MAX_VUS='10'
-$env:SUMMARY_PATH='data/k6-load-<고유 실행명>.json'
-k6 run --log-format raw --console-output 'data/k6-load-<고유 실행명>-audit.jsonl' scripts/logging-load/browser-flow.k6.js
+$env:TEST_OUTPUT_PREFIX='data/k6-load-<고유 실행명>'
+node scripts/logging-load/run.mjs
 ```
 
 RATE는 **초당 방문 시작 수**이며 HTTP RPS가 아닙니다. 방문마다 독자 확인·세션·피드와
@@ -152,8 +166,9 @@ $env:VISITS='20'
 $env:AUDIT='1'
 $env:PAUSE_MS='1000'
 $env:VISIT_PAUSE_MS='3000'
-$env:SUMMARY_PATH='data/<고유 실행명>-summary.json'
-k6 run --log-format raw --console-output 'data/<고유 실행명>-audit.jsonl' scripts/logging-load/browser-flow.k6.js
+$env:TEST_PURPOSE='recommendation_validation'
+$env:TEST_OUTPUT_PREFIX='data/<고유 실행명>'
+node scripts/logging-load/run.mjs
 ```
 
 audit의 interest_selection에는 category·선택 기사·이전 클릭 수·선택 정책·부족 건수가 남습니다.

@@ -22,6 +22,9 @@ if(selection==='interest'){
 }
 const summaryPath=__ENV.SUMMARY_PATH||'data/k6-summary.json';
 const audit=__ENV.AUDIT==='1';
+const testRunId=__ENV.TEST_RUN_ID,testPurpose=__ENV.TEST_PURPOSE;
+if(__ENV.EXCLUSIONS_MANAGED!=='1'||!audit)throw new Error('USE_NODE_LOGGING_LOAD_RUNNER');
+if(!testRunId||!/^[-a-zA-Z0-9_]{1,80}$/.test(testRunId)||!['load_test','recommendation_validation'].includes(testPurpose)||!__ENV.LOGGING_TEST_TOKEN)throw new Error('TEST_CONTEXT_REQUIRED');
 const likeEvery=integer(__ENV.LIKE_EVERY,0,0,10000);
 if(likeEvery&&(selection!=='interest'||!audit))throw new Error('LIKES_REQUIRE_INTEREST_AUDIT');
 const likedArticles=new Set();
@@ -44,7 +47,7 @@ const offered=new Counter('offered_records'),retries=new Counter('event_retries'
 let readerId=null;
 const seenArticles={}; // VU-local; count only acknowledged clicks.
 function body(response){try{return response.json();}catch{return null;}}
-function params(name){return {headers:{Origin:base,'Content-Type':'application/json'},tags:{name},timeout:'10s',redirects:0};}
+function params(name){return {headers:{Origin:base,'Content-Type':'application/json','X-News-Test-Run-Id':testRunId,'X-News-Test-Purpose':testPurpose,'X-News-Test-Token':__ENV.LOGGING_TEST_TOKEN},tags:{name},timeout:'10s',redirects:0};}
 function ensure(ok,name){
  check(ok,{[name]:v=>Boolean(v)});
  if(!ok){flowFailed.add(true);execution.test.abort(name);}
@@ -60,6 +63,8 @@ function uuid(){
  return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
 }
 export function setup(){
+ const preflight=http.post(base+'/api/behavior/test-check',null,params('behavior/test-check'));
+ ensure(preflight.status===200&&body(preflight)?.marking_version===1&&body(preflight)?.test_context?.test_run_id===testRunId&&body(preflight)?.test_context?.test_purpose===testPurpose,'test_marking_preflight');
  const r=http.get(base+'/api/behavior/status',params('behavior/status'));
  ensure(r.status===200&&body(r)?.enabled===true,'collection_enabled_preflight');
  if(selection==='interest'){
@@ -67,7 +72,7 @@ export function setup(){
   const available=body(categories)?.category_list;
   ensure(categories.status===200&&Array.isArray(available)&&input.groups.every(g=>interestCategories(g.reader).every(c=>available.includes(c))),'interest_categories_available');
  }
- return {run_id:uuid()};
+ return {run_id:testRunId};
 }
 function sendEvent(event,context){
  const payload=JSON.stringify({events:[event]}); // Freeze ID, time and body across attempts.
@@ -103,12 +108,15 @@ export default function(data){
  const id=body(response)?.reader_id;
  ensure(response.status===200&&typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id),'backend_reader_issued');
  ensure(readerId===null||readerId===id,'same_reader_across_visits');
- readerId=id;session();
- const context={run_id:data.run_id,vu:execution.vu.idInTest,visit,reader_key:group.reader.reader_key,reader_id:readerId};
+ readerId=id;
+ const context={run_id:data.run_id,test_purpose:testPurpose,vu:execution.vu.idInTest,visit,reader_key:group.reader.reader_key,reader_id:readerId};
  auditRow({...context,kind:'reader_binding'});
+ session();
  const filter=selection==='interest'?{category:interestCategories(group.reader)[visit%interestCategories(group.reader).length]}:{};
  const feedResponse=http.post(base+'/api/v1/news/feed',JSON.stringify(filter),params('news/feed'));
  const feed=body(feedResponse);
+ if(Array.isArray(feed?.items))auditRow({...context,kind:'feed_received',http_status:feedResponse.status,collection_enabled:feed.collection_enabled,served_at:feed.served_at,
+  items:feed.items.filter(i=>i&&typeof i==='object').map(i=>({article_id:i.article_id,impression_id:i.impression_id}))});
  ensure(feedResponse.status===200&&validFeed(feed,readerId),'feed_and_served_ack_verified');
  offered.add(feed.items.length);
  auditRow({...context,kind:'feed',filter,request_id:feed.request_id,served_at:feed.served_at,items:feed.items.map(i=>({article_id:i.article_id,impression_id:i.impression_id,position:i.position,...(selection==='interest'?{category:i.category,title:i.title,subcategory:i.subcategory}: {})}))});
@@ -149,7 +157,7 @@ export default function(data){
  sleep(visitPause/1000);
 }
 export function handleSummary(data){
- const result={mode,selection,like_every:likeEvery,source_on_server:'browser',inference_verified:false,database_verified:false,gcs_verified:false,
+ const result={mode,selection,like_every:likeEvery,test_run_id:testRunId,test_purpose:testPurpose,source_on_server:'browser',inference_verified:false,database_verified:false,gcs_verified:false,
   notes:selection==='interest'?'Synthetic interest seeding: explicit category filters and least-clicked/revisit selection; no browser exposure, durable cookie export, or inference validation.':'HTTP API simulation; no actual browser exposure. rank mode transfers click positions/counts, not article semantics.',metrics:data.metrics};
  return {[summaryPath]:JSON.stringify(result,null,2),stdout:JSON.stringify({summary:summaryPath,completed_visits:data.metrics.completed_visits?.values?.count||0,accepted:data.metrics.events_accepted?.values?.count||0,duplicates:data.metrics.events_duplicate?.values?.count||0})+'\n'};
 }
