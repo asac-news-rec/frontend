@@ -14,7 +14,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  const dir=await mkdtemp(resolve('data/k6-integration-'));
  const patterns=resolve(dir,'patterns.json'),mapping=resolve(dir,'mapping.json');
  await writeFile(patterns,JSON.stringify({metadata:{run_id:'fixture'},sessions:[{session_key:'s',reader_key:'r',offered_article_keys:['a'],clicks:[{article_key:'a'}]}]}));
- await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:[{reader_key:'r'}],articles:[{article_key:'a'}]}));
+ await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:[{reader_key:'r',origin_persona_id:'synthetic-tech'}],articles:[{article_key:'a'}]}));
  const listen=async server=>{server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(r=>server.close(r)));return `http://127.0.0.1:${server.address().port}`;};
  const token=randomUUID(),secret=randomUUID();let issued=0,lose=true,unavailable=false,duplicate=0;
  const offered=new Map(),actions=new Map(),feedReaders=[];
@@ -39,6 +39,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
   reply(res,200,{results});
  }));
  const backend=await listen(createServer(async(req,res)=>{
+  if(req.url==='/api/v1/category')return reply(res,200,{category_list:['테크·과학']});
   let id=decode(req);
   if(req.url==='/api/v1/user/anonymous'){
    if(!id){id=`019a0000-0000-7000-8000-${String(++issued).padStart(12,'0')}`;res.setHeader('Set-Cookie',`news_reader=${id}.${sign(id)}; Path=/; HttpOnly`);}
@@ -46,15 +47,18 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
   }
   if(!id)return reply(res,401,{});
   assert.equal(req.url,'/api/v1/news/feed');feedReaders.push(id);
-  reply(res,200,{request_id:randomUUID(),served_at:new Date().toISOString(),next_cursor:null,items:[{article_id:'fixture-article',impression_id:randomUUID(),position:1}]});
+  const chunks=[];for await(const c of req)chunks.push(c);
+  const filters=JSON.parse(Buffer.concat(chunks).toString());
+  if(filters.category!==undefined)assert.equal(filters.category,'테크·과학');
+  reply(res,200,{request_id:randomUUID(),served_at:new Date().toISOString(),next_cursor:null,items:[{article_id:'fixture-article',category:'테크·과학',title:'기술 기사',impression_id:randomUUID(),position:1}]});
  }));
  const reserve=createServer();reserve.listen(0,'127.0.0.1');await once(reserve,'listening');const port=reserve.address().port;await new Promise(r=>reserve.close(r));
  const base=`http://127.0.0.1:${port}`;
  const web=createDevServer({root,origin:base,backendBaseUrl:backend,logging:{url:logging,token}});
  web.listen(port,'127.0.0.1');await once(web,'listening');t.after(()=>new Promise(r=>web.close(r)));
- const run=async(name,visits,mode='smoke')=>{
+ const run=async(name,visits,mode='smoke',selection='rank')=>{
   const summary=resolve(dir,name+'.json');
-  const child=spawn(process.env.K6_BIN,['run','--quiet','scripts/logging-load/browser-flow.k6.js'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:'2',VISITS:String(visits),MODE:mode,RATE:'2',DURATION_SECONDS:'2',MAX_VUS:'2',SELECTION:'rank',PAUSE_MS:'0',SUMMARY_PATH:summary,AUDIT:'0',K6_NO_USAGE_REPORT:'true'},stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.env.K6_BIN,['run','--quiet','scripts/logging-load/browser-flow.k6.js'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:selection==='interest'?'1':'2',VISITS:String(visits),MODE:mode,RATE:'2',DURATION_SECONDS:'2',MAX_VUS:'2',SELECTION:selection,PAUSE_MS:'0',VISIT_PAUSE_MS:'0',SUMMARY_PATH:summary,AUDIT:selection==='interest'?'1':'0',K6_NO_USAGE_REPORT:'true'},stdio:['ignore','pipe','pipe']});
   let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
   const kill=setTimeout(()=>child.kill(),45000);const [code]=await once(child,'close');clearTimeout(kill);
   const result=await readFile(summary,'utf8').catch(()=>{throw new Error(`k6 exited ${code}: ${output}`);});
@@ -68,6 +72,12 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  const arrivals=load.summary.metrics.completed_visits.values.count;
  assert(arrivals>=4&&arrivals<=5); // A visit on the duration boundary is scheduler-dependent.
  assert.equal(actions.size,4+arrivals);
+ const interest=await run('interest',4,'smoke','interest');
+ assert.equal(interest.code,0,interest.output);
+ assert.equal(interest.summary.metrics.completed_visits.values.count,4);
+ assert.equal(interest.summary.metrics.events_accepted.values.count,4);
+ assert.match(interest.output,/interest_selection/);
+ assert.equal(interest.summary.inference_verified,false);
  unavailable=true;const before=actions.size;const bad=await run('outage',1);
  assert.notEqual(bad.code,0);assert.equal(actions.size,before);
  assert.equal(bad.summary.database_verified,false);

@@ -4,16 +4,22 @@ import execution from 'k6/execution';
 import crypto from 'k6/crypto';
 import {Counter,Rate} from 'k6/metrics';
 import {dataset,integer,origin,validFeed,selectClicks,ackState} from './model.mjs';
+import {interestCategories,interestClicks} from './interest.mjs';
 
 const base=origin(__ENV.BASE_URL,__ENV.ALLOW_REMOTE_LOAD);
 if(!__ENV.PATTERNS||!__ENV.MAPPING)throw new Error('PATTERNS_AND_MAPPING_REQUIRED');
 const input=dataset(JSON.parse(open(__ENV.PATTERNS)),JSON.parse(open(__ENV.MAPPING)));
 const mode=__ENV.MODE||'smoke',selection=__ENV.SELECTION||'rank';
-if(!['smoke','load'].includes(mode)||!['rank','mapped'].includes(selection))throw new Error('INVALID_MODE');
+if(!['smoke','load'].includes(mode)||!['rank','mapped','interest'].includes(selection))throw new Error('INVALID_MODE');
 const vus=integer(__ENV.VUS,1,1,500),visits=integer(__ENV.VISITS,1,1,10000);
 const rate=integer(__ENV.RATE,1,1,1000),duration=integer(__ENV.DURATION_SECONDS,30,1,3600);
 const maxVus=integer(__ENV.MAX_VUS,Math.max(vus,10),vus,500);
 const pause=integer(__ENV.PAUSE_MS,200,0,60000);
+const visitPause=integer(__ENV.VISIT_PAUSE_MS,pause,0,60000);
+if(selection==='interest'){
+ if(mode!=='smoke'||vus!==input.groups.length||__ENV.AUDIT!=='1')throw new Error('INTEREST_REQUIRES_ONE_VU_PER_PERSONA_SMOKE_AUDIT');
+ input.groups.forEach(g=>interestCategories(g.reader));
+}
 const summaryPath=__ENV.SUMMARY_PATH||'data/k6-summary.json';
 const audit=__ENV.AUDIT==='1';
 export const options={
@@ -31,6 +37,7 @@ const flowFailed=new Rate('flow_failed'),completed=new Counter('completed_visits
 const accepted=new Counter('events_accepted'),duplicates=new Counter('events_duplicate'),unconfirmed=new Counter('events_unconfirmed');
 const offered=new Counter('offered_records'),retries=new Counter('event_retries');
 let readerId=null;
+const seenArticles={}; // VU-local; count only acknowledged clicks.
 function body(response){try{return response.json();}catch{return null;}}
 function params(name){return {headers:{Origin:base,'Content-Type':'application/json'},tags:{name},timeout:'10s',redirects:0};}
 function ensure(ok,name){
@@ -50,6 +57,11 @@ function uuid(){
 export function setup(){
  const r=http.get(base+'/api/behavior/status',params('behavior/status'));
  ensure(r.status===200&&body(r)?.enabled===true,'collection_enabled_preflight');
+ if(selection==='interest'){
+  const categories=http.post(base+'/api/v1/category',null,params('category'));
+  const available=body(categories)?.category_list;
+  ensure(categories.status===200&&Array.isArray(available)&&input.groups.every(g=>interestCategories(g.reader).every(c=>available.includes(c))),'interest_categories_available');
+ }
  return {run_id:uuid()};
 }
 function sendEvent(event,context){
@@ -89,23 +101,33 @@ export default function(data){
  readerId=id;session();
  const context={run_id:data.run_id,vu:execution.vu.idInTest,visit,reader_key:group.reader.reader_key,reader_id:readerId};
  auditRow({...context,kind:'reader_binding'});
- const feedResponse=http.post(base+'/api/v1/news/feed','{}',params('news/feed'));
+ const filter=selection==='interest'?{category:interestCategories(group.reader)[visit%interestCategories(group.reader).length]}:{};
+ const feedResponse=http.post(base+'/api/v1/news/feed',JSON.stringify(filter),params('news/feed'));
  const feed=body(feedResponse);
  ensure(feedResponse.status===200&&validFeed(feed,readerId),'feed_and_served_ack_verified');
  offered.add(feed.items.length);
- auditRow({...context,kind:'feed',request_id:feed.request_id,served_at:feed.served_at,items:feed.items.map(i=>({article_id:i.article_id,impression_id:i.impression_id,position:i.position}))});
+ auditRow({...context,kind:'feed',filter,request_id:feed.request_id,served_at:feed.served_at,items:feed.items.map(i=>({article_id:i.article_id,impression_id:i.impression_id,position:i.position,...(selection==='interest'?{category:i.category,title:i.title,subcategory:i.subcategory}: {})}))});
  let clicks;
- try{clicks=selectClicks(pattern,feed.items,input.articles,selection);}catch{ensure(false,'article_mapping_valid');return;}
+ if(selection==='interest'){
+  const choice=interestClicks(group.reader,feed.items,pattern.clicks.length,visit,seenArticles);
+  auditRow({...context,kind:'interest_selection',persona:group.reader.origin_persona_id,categories:interestCategories(group.reader),policy:choice.policy,requested:choice.requested,eligible:choice.eligible,shortfall:choice.shortfall,
+   selected:choice.selected.map(i=>({article_id:i.article_id,category:i.category,title:i.title,prior_clicks:seenArticles[i.article_id]||0}))});
+  ensure(choice.eligible>0,'interest_articles_available');
+  clicks=choice.selected;
+ }else{
+  try{clicks=selectClicks(pattern,feed.items,input.articles,selection);}catch{ensure(false,'article_mapping_valid');return;}
+ }
  for(const item of clicks){
   sleep(pause/1000);
   sendEvent({event_id:uuid(),event_type:'article_open',event_time:new Date().toISOString(),impression_id:item.impression_id,page_type:'list'},
    {...context,article_id:item.article_id});
+  seenArticles[item.article_id]=(seenArticles[item.article_id]||0)+1;
  }
  completed.add(1);flowFailed.add(false);
- sleep(pause/1000);
+ sleep(visitPause/1000);
 }
 export function handleSummary(data){
  const result={mode,selection,source_on_server:'browser',inference_verified:false,database_verified:false,gcs_verified:false,
-  notes:'HTTP API simulation; no actual browser exposure. rank mode transfers click positions/counts, not article semantics.',metrics:data.metrics};
+  notes:selection==='interest'?'Synthetic interest seeding: explicit category filters and least-clicked/revisit selection; no browser exposure, durable cookie export, or inference validation.':'HTTP API simulation; no actual browser exposure. rank mode transfers click positions/counts, not article semantics.',metrics:data.metrics};
  return {[summaryPath]:JSON.stringify(result,null,2),stdout:JSON.stringify({summary:summaryPath,completed_visits:data.metrics.completed_visits?.values?.count||0,accepted:data.metrics.events_accepted?.values?.count||0,duplicates:data.metrics.events_duplicate?.values?.count||0})+'\n'};
 }
