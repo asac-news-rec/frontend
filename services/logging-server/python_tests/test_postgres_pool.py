@@ -80,7 +80,7 @@ def test_export_pages_preserve_interval_payload_membership_and_retry(database, m
         store.prepare_exports((iso(now), iso(now + 1000)), "test-interval")
         assert {j["job_id"] for j in store.jobs(True)} == identities
         messages = [r.message for r in caplog.records if r.message.startswith("logging_export_prepare_batch")]
-        assert len(messages) == 9  # Five raw served pages (including exclusions), four action pages.
+        assert len(messages) == 9  # Eight in-range served rows plus terminal page; seven actions.
         assert all("wait_ms=" in m and "work_ms=" in m and "failed=False" in m for m in messages)
         assert all("reader-" not in m and "imp-" not in m for m in messages)
 
@@ -509,3 +509,80 @@ def test_capacity_across_two_pools_and_legacy_writer(database):
         with ThreadPoolExecutor(max_workers=6) as workers:
             assert sum(workers.map(send, range(18))) == 5
         assert legacy.counts() == {"served": 5, "actions": 0}
+
+
+def test_pooled_intake_commits_during_export_page(database, monkeypatch):
+    reached, release = threading.Event(), threading.Event()
+    with closing(PostgresStore(database)) as worker, closing(PooledPostgresStore(database)) as intake:
+        intake.intake_served({"records": [record()]})
+        insert = worker._insert_export_groups
+        def pause(*args):
+            reached.set()
+            assert release.wait(5)
+            return insert(*args)
+        monkeypatch.setattr(worker, "_insert_export_groups", pause)
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            exporting = threads.submit(worker.prepare_exports)
+            try:
+                assert reached.wait(3)
+                result = threads.submit(intake.intake_served, {"records": [record("other", "other")]})
+                assert result.result(timeout=2)["results"][0]["status"] == "accepted"
+                assert not exporting.done()
+            finally:
+                release.set()
+            exporting.result(timeout=5)
+
+
+def test_receipt_window_does_not_scan_unrelated_rows(database, monkeypatch, caplog):
+    now = int(time.time() * 1000)
+    with closing(PostgresStore(database, now=lambda: now)) as store:
+        store.intake_served({"records": [record(impression=f"old-{i}") for i in range(100)]})
+        store.now = lambda: now + 1000
+        store.intake_served({"records": [record(impression="target")]})
+        with caplog.at_level("INFO", logger="logging_service.postgres"):
+            store.prepare_exports((iso(now + 1000), iso(now + 2000)), "target-window")
+        logs = [r.message for r in caplog.records if r.message.startswith("logging_export_prepare_batch")]
+        assert len(logs) == 2
+        assert "rows=1 " in logs[0] and "rows=0 " in logs[1]
+        assert sum(j["row_count"] for j in store.jobs(True)) == 1
+
+
+def test_counter_tracks_rollback_delete_and_legacy_writer(database):
+    with closing(PostgresStore(database)) as legacy, closing(PooledPostgresStore(database)) as pooled:
+        legacy.intake_served({"records": [record()]})
+        pooled.intake_actions({"events": [event()]}, "reader", True)
+        assert legacy.counts() == {"served": 1, "actions": 1}
+        with pytest.raises(RuntimeError):
+            with legacy.transaction():
+                legacy.db.execute("DELETE FROM action_records")
+                raise RuntimeError("rollback")
+        assert legacy.counts() == {"served": 1, "actions": 1}
+        legacy.revoke("reader")
+        legacy.finish_deletion("reader")
+        assert legacy.counts() == {"served": 0, "actions": 0}
+
+
+def test_prune_releases_gate_between_pages_and_updates_counter(database, monkeypatch):
+    from contextlib import contextmanager
+    import logging_service.postgres as postgres
+    monkeypatch.setattr(postgres, "EXPORT_PREPARE_BATCH_SIZE", 2)
+    now = int(time.time() * 1000)
+    old = now - 26 * 60 * 60 * 1000
+    with closing(PostgresStore(database, now=lambda: old)) as worker, closing(PooledPostgresStore(database)) as intake:
+        worker.intake_served({"records": [dict(record(impression=f"old-{i}"), served_at=iso(old)) for i in range(5)]})
+        worker.prepare_exports()
+        worker.db.execute("UPDATE export_jobs SET status='uploaded', storage_receipt='{}'::jsonb || jsonb_build_object('generation','test')")
+        worker.now = lambda: now
+        original = worker.transaction
+        progress = []
+        @contextmanager
+        def transaction(**kwargs):
+            with original(**kwargs):
+                yield
+            if not progress and worker.counts()["served"] == 3:
+                progress.append(intake.intake_served({"records": [record("new", "new")]}))
+        monkeypatch.setattr(worker, "transaction", transaction)
+        assert worker.prune_exported_records() == {"served": 5, "actions": 0}
+        assert progress[0]["results"][0]["status"] == "accepted"
+        assert worker.counts() == {"served": 1, "actions": 0}
+        assert all(j["content"] == "" for j in worker.db.execute("SELECT * FROM export_jobs"))

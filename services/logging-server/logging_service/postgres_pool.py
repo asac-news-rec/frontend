@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager, nullcontext
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from .postgres import Database, INTAKE_LOCK, PostgresStore
+from .postgres import Database, INTAKE_LOCK, PostgresStore, postgres_counts
 from .schema import envelope, identifier
 from .store import Store
 
@@ -46,7 +46,8 @@ class _IntakeSession(Store):
     def transaction(self):
         with self.connection.transaction():
             # An old API/worker obtains this same key exclusively. This preserves
-            # mixed-revision safety, export snapshots, revocation and pruning.
+            # mixed-revision safety, revocation and pruning. New export pages
+            # take this gate in shared mode and do not block pooled intake.
             self.acquire("maintenance_wait_ms", "SELECT pg_advisory_xact_lock_shared(%s)", (INTAKE_LOCK,))
             for name, namespace, values in [("reader_wait_ms", READER_NAMESPACE, self.readers),
                                              ("record_wait_ms", self.namespace, self.keys)]:
@@ -75,6 +76,9 @@ class _IntakeSession(Store):
         if sum(self.counts().values()) + len(rows) > maximum:
             raise OverflowError("INBOX_CAPACITY")
         super().insert_records(query, rows, maximum)
+
+    def counts(self):
+        return postgres_counts(self.db)
 
     def jobs(self, force=False):
         # PostgreSQL requires a boolean parameter for OR (SQLite uses int).

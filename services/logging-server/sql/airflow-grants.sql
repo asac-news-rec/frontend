@@ -16,4 +16,5 @@ GRANT SELECT, INSERT, DELETE ON behavior_logging.export_members TO :"airflow_rol
 GRANT SELECT, INSERT ON behavior_logging.export_jobs TO :"airflow_role";
 GRANT UPDATE (status, attempts, last_error, next_attempt_at, storage_receipt, content)
     ON behavior_logging.export_jobs TO :"airflow_role";
+GRANT SELECT, UPDATE ON behavior_logging.inbox_counts TO :"airflow_role";
 COMMIT;
