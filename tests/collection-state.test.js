@@ -43,3 +43,14 @@ test('collection schedule slows KST midnight and schedules from now without catc
  assert.equal(nextVisitAt(day,1500,2100,0.5)-day,1800000);
  assert.equal(nextVisitAt(night,1500,2100,0.5)-night,5400000);
 });
+
+test('container checkpoint resumes with a different ephemeral PID lock directory',()=>{
+ const directory=mkdtempSync(resolve('data/collection-container-state-'));
+ const options={directory,key:Buffer.alloc(32,9),fingerprint:'container',readers:1,initialSpreadMs:0};
+ const first=openCollectionState({...options,lockDirectory:mkdtempSync(resolve('data/collection-pod-one-'))});
+ const saved=first.get(0);saved.reader_id='fixture-reader';saved.pending={kind:'event',event:{event_id:'same-id'}};
+ first.save(0,saved);first.close();
+ const second=openCollectionState({...options,lockDirectory:mkdtempSync(resolve('data/collection-pod-two-'))});
+ try{assert.equal(second.get(0).reader_id,'fixture-reader');assert.equal(second.get(0).pending.event.event_id,'same-id');}
+ finally{second.close();}
+});

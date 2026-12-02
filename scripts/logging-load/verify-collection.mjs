@@ -38,7 +38,7 @@ export async function verifyCollection(env=process.env){
  const decipher=createDecipheriv('aes-256-gcm',key,Buffer.from(sealed.nonce,'base64'));
  decipher.setAuthTag(Buffer.from(sealed.tag,'base64'));
  const meta=JSON.parse(Buffer.concat([decipher.update(Buffer.from(sealed.ciphertext,'base64')),decipher.final()]).toString());
- const state=openCollectionState({directory,key,fingerprint:meta.fingerprint,readers:meta.readers,initialSpreadMs:0});
+ const state=openCollectionState({directory,lockDirectory:env.COLLECT_LOCK_DIR,key,fingerprint:meta.fingerprint,readers:meta.readers,initialSpreadMs:0});
  const mapping=JSON.parse(readFileSync(env.MAPPING,'utf8'));
  const bindings=new Map(rows.filter(r=>r.kind==='reader_binding').map(r=>[r.reader_slot,r]));
  const controls=new Map();

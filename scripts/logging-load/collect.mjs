@@ -27,7 +27,7 @@ const prefix=resolve(process.env.COLLECT_OUTPUT_PREFIX||`data/collection-${new D
 const files={audit:prefix+'-audit.jsonl',summary:prefix+'-summary.json',stateSummary:prefix+'-state-summary.json'};
 if(Object.values(files).some(existsSync))throw new Error('OUTPUT_ALREADY_EXISTS');
 mkdirSync(dirname(prefix),{recursive:true});
-const state=openCollectionState({directory:resolve(process.env.COLLECT_STATE_DIR),key:Buffer.from(keyText,'base64'),fingerprint,readers,initialSpreadMs:spread*1000,resumeSpreadMs:resumeSpread*1000});
+const state=openCollectionState({directory:resolve(process.env.COLLECT_STATE_DIR),lockDirectory:process.env.COLLECT_LOCK_DIR,key:Buffer.from(keyText,'base64'),fingerprint,readers,initialSpreadMs:spread*1000,resumeSpreadMs:resumeSpread*1000});
 const token=randomBytes(32).toString('hex'),server=collectionStateServer(state,token);
 server.listen(0,'127.0.0.1');await once(server,'listening');
 const env={...process.env,VUS:String(readers),DURATION_SECONDS:String(duration),COLLECT_MIN_INTERVAL_SECONDS:String(min),COLLECT_MAX_INTERVAL_SECONDS:String(max),COLLECT_NIGHT_MULTIPLIER:String(nightMultiplier),LIKE_EVERY:String(likeEvery),RECOMMEND_EVERY:String(recommendEvery),COLLECT_STATE_URL:`http://127.0.0.1:${server.address().port}`,COLLECT_STATE_TOKEN:token,SUMMARY_PATH:files.summary,K6_NO_USAGE_REPORT:'true'};
@@ -40,9 +40,13 @@ async function finish(code,signal){
  finally{server.close();state.close();}
  console.log(JSON.stringify({state_summary:files.stateSummary,audit:files.audit,resumed:state.resumed}));process.exitCode=code===0?0:1;
  if(process.env.COLLECT_VERIFY_AFTER==='1'){
-  try{const report=await verifyCollection({...process.env,COLLECT_OUTPUT_PREFIX:prefix});console.log(JSON.stringify({verification_status:report.status}));}
+  try{const report=await verifyCollection({...process.env,COLLECT_OUTPUT_PREFIX:prefix});console.log(JSON.stringify({verification_status:report.status}));if(report.status!=='api_checks_complete_features_pending')process.exitCode=1;}
   catch{console.error('COLLECTION_VERIFICATION_FAILED');process.exitCode=1;}
  }
 }
 child.once('error',()=>finish(null,'SPAWN_ERROR'));child.once('close',finish);
-for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>child.kill(signal));
+for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>{
+ // During post-run verification k6 has exited; do not swallow Pod shutdown.
+ if(finished)process.exit(signal==='SIGINT'?130:143);
+ child.kill(signal);
+});

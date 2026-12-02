@@ -15,10 +15,13 @@ export function replaceCheckpoint(temp,target,rename=renameSync,pause=ms=>Atomic
  }
 }
 
-export function openCollectionState({directory,key,fingerprint,readers,initialSpreadMs,resumeSpreadMs=60000,now=Date.now}){
+export function openCollectionState({directory,lockDirectory=directory,key,fingerprint,readers,initialSpreadMs,resumeSpreadMs=60000,now=Date.now}){
  if(!Buffer.isBuffer(key)||key.length!==32)throw new Error('STATE_KEY_MUST_BE_32_BYTES');
  mkdirSync(directory,{recursive:true,mode:0o700});
- const lock=join(directory,'writer.lock');
+ // Container entrypoint holds a filesystem flock for the entire process tree.
+ // Its per-container PID lock must not survive a Pod replacement.
+ mkdirSync(lockDirectory,{recursive:true,mode:0o700});
+ const lock=join(lockDirectory,'writer.lock');
  if(existsSync(lock)){
   const previous=JSON.parse(readFileSync(lock,'utf8'));
   if(previous.host!==hostname())throw new Error('STATE_LOCK_OTHER_HOST');
@@ -47,6 +50,10 @@ export function openCollectionState({directory,key,fingerprint,readers,initialSp
   const fd=openSync(temp,'wx',0o600);
   try{writeFileSync(fd,encrypt(value));fsyncSync(fd);}finally{closeSync(fd);}
   replaceCheckpoint(temp,target);
+  if(process.platform==='linux'){
+   const dirFd=openSync(directory,'r');
+   try{fsyncSync(dirFd);}finally{closeSync(dirFd);}
+  }
  };
  try{
   const resumed=existsSync(join(directory,'meta.enc'));
