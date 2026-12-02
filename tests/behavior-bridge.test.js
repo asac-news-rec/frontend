@@ -64,4 +64,23 @@ test('same-origin bridge binds signed reader and replaces forged source headers'
  const req=Readable.from([Buffer.from(JSON.stringify({reader_id:reader}))]);req.method='POST';req.headers={origin,cookie,'content-type':'application/json'};
  await bridge.handle(req,{writeHead(){},setHeader(k,v){headers[k]=v;},end(value){responseBody=JSON.parse(value);}},'/api/behavior/session');
  assert.equal(responseBody.reader_id,reader);assert.equal(headers['Set-Cookie'],undefined);
+ // The source signature uses LOGGING_TOKEN, so collector-token rotation does not
+ // invalidate the cookie, but every simulator request still needs the new token.
+ const rotated='rotated-simulator-token-1234567890';
+ const replacement=createBehaviorBridge(origin,backend,{url:logging,token,simulatorToken:rotated});
+ const disabled=createBehaviorBridge(origin,backend,{url:logging,token});
+ const invoke=async(b,path,tokenValue)=>{
+  const r=Readable.from([Buffer.from(JSON.stringify(path.endsWith('/session')?{reader_id:reader}:{events:[action]}))]);
+  r.method='POST';r.headers={origin,cookie:simCookie,'content-type':'application/json',...(tokenValue?{'x-news-simulator-token':tokenValue}:{})};
+  let status,body;
+  await b.handle(r,{writeHead(s){status=s;},setHeader(){},end(s){body=JSON.parse(s);}},path);
+  return {status,body};
+ };
+ for(const path of ['/api/behavior/session','/api/behavior/events']){
+  assert.equal((await invoke(replacement,path,simulatorToken)).status,403);
+  assert.equal((await invoke(disabled,path,simulatorToken)).status,403);
+  assert.equal((await invoke(disabled,path)).status,403);
+  assert.equal((await invoke(replacement,path,rotated)).status,200);
+ }
+ await assert.rejects(()=>replacement.onFeed({headers:{cookie:simCookie,'x-news-simulator-token':simulatorToken}},{}),/READER_PROOF_INVALID/);
 });

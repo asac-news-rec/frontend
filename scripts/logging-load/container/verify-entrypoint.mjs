@@ -26,14 +26,16 @@ const fs=require('node:fs');
  r.pending={kind:'event',event:{event_id:'fixture-event'}};
  const result=await fetch(url,{method:'POST',headers,body:JSON.stringify(r)});
  if(!result.ok)process.exit(4);
- fs.writeFileSync(process.env.FIXTURE_READY,JSON.stringify({resumed}));
+ const ready=fs.readFileSync(require('node:path').join(require('node:path').dirname(process.env.PATTERNS),'ready-target'),'utf8');
+ fs.writeFileSync(ready,JSON.stringify({resumed}));
  setInterval(()=>{},1000);
 })();
 `,{mode:0o700});
  const env={...process.env,BASE_URL:'http://127.0.0.1:1',PATTERNS:join(root,'patterns.json'),MAPPING:join(root,'mapping.json'),VUS:'1',K6_BIN:fake,COLLECT_STATE_DIR:join(root,'state'),COLLECT_KEY_FILE:join(root,'key'),COLLECT_OUTPUT_DIR:join(root,'reports'),COLLECT_VERIFY_AFTER:'0'};
  const running=new Set();
  const start=ready=>{
-  const child=spawn('/app/scripts/logging-load/container/entrypoint.sh',[],{env:{...env,FIXTURE_READY:ready},detached:true,stdio:['ignore','pipe','pipe']});
+  writeFileSync(join(root,'ready-target'),ready);
+  const child=spawn('/app/scripts/logging-load/container/entrypoint.sh',[],{env,detached:true,stdio:['ignore','pipe','pipe']});
   child.output='';child.stdout.on('data',b=>child.output+=b);child.stderr.on('data',b=>child.output+=b);
   running.add(child);child.once('close',()=>running.delete(child));return child;
  };

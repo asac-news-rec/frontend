@@ -9,7 +9,23 @@
 - 원격 collect/verify는 인증 토큰이 없으면 로컬에서 중단합니다. 수집은 status/session/events 응답 source도 확인하여 구버전 게이트웨이가 browser로 받으면 중단합니다. localhost fixture만 무인증을 허용합니다. 기존 부하용 browser-flow는 이 변경 대상이 아니며 운영 부하 시험 허가로 해석하지 않습니다.
 - 기존 100명 상태·키·입력 fingerprint는 유지합니다. browser→simulator 전환 전에 pending/queue가 없어야 합니다. 남은 이벤트는 source 변경으로 EVENT_ID_CONFLICT가 날 수 있어 자동 변환하지 않고 수동 대조를 요구합니다. 상태에 collection_source를 저장하고 simulator→browser 강등은 차단합니다. 이미 저장된 browser 이력은 소급 수정하지 않습니다.
 
-## 적용 순서
+## 기존 쿠키와 토큰 교체
+
+source 없는 기존 서명 쿠키는 browser입니다. 같은 reader_id라도 다른 세션/브라우저의 쿠키는 각각 판단하며, 이 설정이 독자 ID 전체를 영구 simulator로 등록하는 것은 아닙니다. 기존 무표시 독자 제외 표가 필요한 이유이기도 합니다.
+
+| 요청 | /session | /events | onFeed |
+|---|---|---|---|
+| browser 쿠키, 토큰 없음 | browser 유지 | browser 전송 | 정상 수집 |
+| browser 쿠키, 유효 토큰 | simulator 쿠키로 갱신(독자 proof 필요) | 갱신 전에는 403 | 갱신 전에는 수집 비활성 |
+| simulator 쿠키, 유효 토큰 | simulator 유지 | simulator 전송 | 정상 수집 |
+| simulator 쿠키, 토큰 없음 | 403 | 403 | 수집 비활성 |
+| 잘못되거나 폐기된 토큰 전송 | 403 | 403 | 수집 비활성 |
+
+토큰을 교체하면 구 토큰은 즉시 거절하며 새 토큰을 받은 수집기는 기존 simulator 쿠키를 재사용할 수 있습니다(쿠키 서명용 LOGGING_TOKEN은 별개). 서버에서 토큰 설정을 제거하면 simulator 요청은 중단됩니다. 토큰을 지워 browser로 강등하는 것은 거절합니다. 기존 일반 browser 쿠키는 영향을 받지 않습니다.
+
+onFeed의 READER_PROOF_INVALID는 backend-proxy에서 처리하여 성공한 피드 응답 자체는 유지하고 `collection_enabled=false`를 붙입니다. served 수집을 생략하고 수집기는 이를 보고 중단합니다. 원래 백엔드 오류까지 HTTP 200으로 바꾸는 것은 아닙니다.
+
+## 배포 순서
 
 1. 게이트웨이 코드 리뷰·배포와 전용 토큰 Secret 주입, 요청 헤더가 Nginx 경유로 전달되는지 확인합니다. 수집기 토큰은 브라우저 번들에 포함하지 않습니다.
 2. 윤모님 담당의 학습/평가 제외 조건과 기존 100명 제외 표 반영 완료를 확인합니다. 피처는 유지, 발표 전 모델 학습·평가는 제외합니다. reader_profile/article 집계까지의 실제 처리 범위는 ML 검증을 받습니다.

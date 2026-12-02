@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
-import {readFileSync,writeFileSync,mkdirSync,existsSync} from 'node:fs';
+import {readFileSync,mkdirSync,existsSync} from 'node:fs';
 import {resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {once} from 'node:events';
@@ -9,6 +9,7 @@ import {interestCategories} from './interest.mjs';
 import {openCollectionState,collectionStateServer} from './collection-state.mjs';
 import {verifyCollection} from './verify-collection.mjs';
 import {simulatorToken} from './simulator-auth.mjs';
+import {collectionChildEnv,finishCollectionState} from './collection-process.mjs';
 
 const base=origin(process.env.BASE_URL,process.env.ALLOW_REMOTE_LOAD);
 const collectorToken=simulatorToken(process.env,base);
@@ -44,22 +45,20 @@ try{
 }catch(error){state.close();throw error;}
 const token=randomBytes(32).toString('hex'),server=collectionStateServer(state,token);
 server.listen(0,'127.0.0.1');await once(server,'listening');
-const env={...process.env,VUS:String(readers),DURATION_SECONDS:String(duration),COLLECT_MIN_INTERVAL_SECONDS:String(min),COLLECT_MAX_INTERVAL_SECONDS:String(max),COLLECT_NIGHT_MULTIPLIER:String(nightMultiplier),LIKE_EVERY:String(likeEvery),RECOMMEND_EVERY:String(recommendEvery),COLLECT_STATE_URL:`http://127.0.0.1:${server.address().port}`,COLLECT_STATE_TOKEN:token,SUMMARY_PATH:files.summary,K6_NO_USAGE_REPORT:'true'};
-delete env.COLLECT_STATE_KEY;delete env.COLLECT_KEY_FILE;
-env.COLLECT_SIMULATOR_TOKEN=collectorToken;delete env.COLLECT_SIMULATOR_TOKEN_FILE;
+const env={...collectionChildEnv(process.env),VUS:String(readers),DURATION_SECONDS:String(duration),COLLECT_MIN_INTERVAL_SECONDS:String(min),COLLECT_MAX_INTERVAL_SECONDS:String(max),COLLECT_NIGHT_MULTIPLIER:String(nightMultiplier),LIKE_EVERY:String(likeEvery),RECOMMEND_EVERY:String(recommendEvery),COLLECT_STATE_URL:`http://127.0.0.1:${server.address().port}`,COLLECT_STATE_TOKEN:token,SUMMARY_PATH:files.summary,K6_NO_USAGE_REPORT:'true',COLLECT_SIMULATOR_TOKEN:collectorToken};
 const child=spawn(process.env.K6_BIN||'k6',['run','--quiet','--log-format','raw','--console-output',files.audit,fileURLToPath(new URL('./collect.k6.js',import.meta.url))],{env,stdio:'inherit'});
 let finished=false;
 async function finish(code,signal){
  if(finished)return;finished=true;
- try{writeFileSync(files.stateSummary,JSON.stringify({...state.summary(),exit_code:code,signal},null,2),{flag:'wx',mode:0o600});}
- finally{server.close();state.close();}
+ if(!finishCollectionState({state,server,file:files.stateSummary,code,signal})){process.exitCode=1;return;}
  console.log(JSON.stringify({state_summary:files.stateSummary,audit:files.audit,resumed:state.resumed}));process.exitCode=code===0?0:1;
  if(process.env.COLLECT_VERIFY_AFTER==='1'){
   try{const report=await verifyCollection({...process.env,COLLECT_OUTPUT_PREFIX:prefix});console.log(JSON.stringify({verification_status:report.status}));if(report.status!=='api_checks_complete_features_pending')process.exitCode=1;}
   catch{console.error('COLLECTION_VERIFICATION_FAILED');process.exitCode=1;}
  }
 }
-child.once('error',()=>finish(null,'SPAWN_ERROR'));child.once('close',finish);
+const finishSafely=(code,signal)=>{void finish(code,signal).catch(()=>{console.error('COLLECTION_FINISH_FAILED');process.exitCode=1;});};
+child.once('error',()=>finishSafely(null,'SPAWN_ERROR'));child.once('close',finishSafely);
 for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>{
  // During post-run verification k6 has exited; do not swallow Pod shutdown.
  if(finished)process.exit(signal==='SIGINT'?130:143);
