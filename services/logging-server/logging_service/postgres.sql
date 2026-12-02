@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY);
-INSERT INTO schema_version VALUES(1) ON CONFLICT DO NOTHING;
+INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version);
 CREATE TABLE IF NOT EXISTS served_records (
  impression_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, reader_id TEXT NOT NULL,
  article_id TEXT NOT NULL, position BIGINT NOT NULL CHECK(position>0), served_at TEXT NOT NULL,
@@ -42,38 +42,10 @@ CREATE TABLE IF NOT EXISTS deletion_targets (
 CREATE INDEX IF NOT EXISTS served_receipt_cursor ON served_records(received_at, impression_id);
 CREATE INDEX IF NOT EXISTS actions_receipt_cursor ON action_records(received_at, event_id);
 
--- Installed under the exclusive INTAKE gate. Both old and pooled writers update
--- these counts through triggers, including rollback, deletion and retention.
-CREATE TABLE IF NOT EXISTS inbox_counts (
- singleton BOOLEAN PRIMARY KEY CHECK(singleton),
- served BIGINT NOT NULL CHECK(served >= 0),
- actions BIGINT NOT NULL CHECK(actions >= 0)
-);
-INSERT INTO inbox_counts
-SELECT TRUE, (SELECT count(*) FROM served_records), (SELECT count(*) FROM action_records)
-WHERE NOT EXISTS (SELECT 1 FROM inbox_counts);
-CREATE OR REPLACE FUNCTION update_inbox_counts() RETURNS trigger
-LANGUAGE plpgsql SET search_path = behavior_logging, pg_temp AS $$
-DECLARE delta BIGINT;
-BEGIN
- delta := CASE WHEN TG_OP = 'INSERT' THEN 1 ELSE -1 END;
- IF TG_TABLE_NAME = 'served_records' THEN
-  UPDATE inbox_counts SET served=served+delta WHERE singleton=TRUE;
- ELSE
-  UPDATE inbox_counts SET actions=actions+delta WHERE singleton=TRUE;
- END IF;
- RETURN NULL;
-END;
-$$;
-DO $$
-BEGIN
- IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='served_records'::regclass AND tgname='served_inbox_count') THEN
-  CREATE TRIGGER served_inbox_count AFTER INSERT OR DELETE ON served_records
-  FOR EACH ROW EXECUTE FUNCTION update_inbox_counts();
- END IF;
- IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='action_records'::regclass AND tgname='actions_inbox_count') THEN
-  CREATE TRIGGER actions_inbox_count AFTER INSERT OR DELETE ON action_records
-  FOR EACH ROW EXECUTE FUNCTION update_inbox_counts();
- END IF;
-END;
-$$;
+-- Version 2 removes the derived counter and its global row-write contention.
+-- Run only after draining old API/worker revisions; original logs/jobs stay intact.
+DROP TRIGGER IF EXISTS served_inbox_count ON served_records;
+DROP TRIGGER IF EXISTS actions_inbox_count ON action_records;
+DROP FUNCTION IF EXISTS update_inbox_counts();
+DROP TABLE IF EXISTS inbox_counts;
+UPDATE schema_version SET version=2 WHERE version=1;

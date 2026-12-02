@@ -99,15 +99,15 @@ def test_independent_export_preparers_do_not_duplicate_members(database, tmp_pat
 
 def test_different_readers_progress_while_one_transaction_is_paused(database, monkeypatch):
     reached, release = threading.Event(), threading.Event()
-    original = _IntakeSession.capacity
+    original = _IntakeSession.persist
 
-    def pause(session, *args):
+    def pause(session, *args, **kwargs):
         if "slow-reader" in session.readers:
             reached.set()
             assert release.wait(5)
-        return original(session, *args)
+        return original(session, *args, **kwargs)
 
-    monkeypatch.setattr(_IntakeSession, "capacity", pause)
+    monkeypatch.setattr(_IntakeSession, "persist", pause)
     with closing(PooledPostgresStore(database)) as store, ThreadPoolExecutor(max_workers=2) as workers:
         slow = workers.submit(store.intake_served, {"records": [record("slow-reader", "slow")]})
         try:
@@ -138,20 +138,22 @@ def test_concurrent_duplicate_conflict_and_cross_reader_global_ids(database):
         assert store.readiness()["actions"] == 1
 
 
-def test_global_capacity_is_exact_under_parallel_readers_and_atomic_batch(database):
+def test_sampled_capacity_allows_burst_then_blocks_until_refresh(database, monkeypatch):
+    monkeypatch.setattr("logging_service.postgres_pool.CAPACITY_SAMPLE_SECONDS", 60)
     with closing(PooledPostgresStore(database)) as store, ThreadPoolExecutor(max_workers=8) as workers:
-        def send(i):
-            try:
-                store.intake_served({"records": [record(f"reader-{i}", f"imp-{i}")]}, max_records=7)
-                return "accepted"
-            except OverflowError:
-                return "full"
-        results = list(workers.map(send, range(24)))
-        assert results.count("accepted") == 7 and results.count("full") == 17
-        assert store.readiness()["served"] == 7
+        # All requests use a recent empty snapshot; this is deliberately not a quota.
+        with store.session() as session:
+            assert store.capacity_sample.read(session.db) == 0
+        results = list(workers.map(lambda i: store.intake_served(
+            {"records": [record(f"reader-{i}", f"imp-{i}")]}, max_records=7), range(24)))
+        assert all(result["results"][0]["status"] == "accepted" for result in results)
+        assert store.readiness()["served"] == 24
+        store.capacity_sample.expires_at = 0
+        with pytest.raises(OverflowError):
+            store.intake_served({"records": [record("new", "new")]}, max_records=7)
         with pytest.raises(InputError):
             store.intake_served({"records": [record("new", "valid"), record("new", "bad", score=True)]}, atomic=True)
-        assert store.readiness()["served"] == 7
+        assert store.readiness()["served"] == 24
 
 
 def test_multi_reader_batches_reverse_order_do_not_deadlock(database):
@@ -164,14 +166,14 @@ def test_multi_reader_batches_reverse_order_do_not_deadlock(database):
 
 def test_revocation_waits_for_intake_then_blocks_late_events(database, tmp_path, monkeypatch):
     reached, release = threading.Event(), threading.Event()
-    original = _IntakeSession.insert_records
+    original = _IntakeSession.persist
 
-    def pause(session, *args):
+    def pause(session, *args, **kwargs):
         reached.set()
         assert release.wait(5)
-        return original(session, *args)
+        return original(session, *args, **kwargs)
 
-    monkeypatch.setattr(_IntakeSession, "insert_records", pause)
+    monkeypatch.setattr(_IntakeSession, "persist", pause)
     with closing(PooledPostgresStore(database)) as store, closing(PostgresStore(database)) as legacy, ThreadPoolExecutor(max_workers=2) as workers:
         incoming = workers.submit(store.intake_served, {"records": [record()]})
         try:
@@ -240,6 +242,7 @@ def test_full_capacity_duplicate_invalid_and_atomic_rollback(database):
     with closing(PooledPostgresStore(database)) as store:
         row = record()
         store.intake_served({"records": [row]}, max_records=1)
+        store.capacity_sample.expires_at = 0
         assert store.intake_served({"records": [row]}, atomic=True, max_records=1)["results"][0]["status"] == "duplicate"
         invalid = record("other", "bad", score=True)
         assert store.intake_served({"records": [invalid]}, max_records=1)["results"][0]["status"] == "rejected"
@@ -341,19 +344,21 @@ def test_reader_lock_is_shared_between_independent_pools(database, caplog):
         assert all("blocked-reader" not in message for message in diagnostics)
 
 
-def test_capacity_across_two_pools_and_legacy_writer(database):
+def test_capacity_samples_are_per_pool_and_legacy_counts_remain_exact(database, monkeypatch):
+    monkeypatch.setattr("logging_service.postgres_pool.CAPACITY_SAMPLE_SECONDS", 60)
     with closing(PooledPostgresStore(database)) as first, closing(PooledPostgresStore(database)) as second, closing(PostgresStore(database)) as legacy:
-        # Include a legacy writer, as during a rolling deployment.
-        stores = [first, second, legacy]
-        def send(i):
-            try:
-                stores[i % 3].intake_served({"records": [record(f"r-{i}", f"i-{i}")]}, max_records=5)
-                return True
-            except OverflowError:
-                return False
-        with ThreadPoolExecutor(max_workers=6) as workers:
-            assert sum(workers.map(send, range(18))) == 5
-        assert legacy.counts() == {"served": 5, "actions": 0}
+        for store in (first, second):
+            with store.session() as session:
+                assert store.capacity_sample.read(session.db) == 0
+        legacy.intake_served({"records": [record(f"r-{i}", f"i-{i}") for i in range(5)]}, max_records=5)
+        for i, store in enumerate((first, second)):
+            store.intake_served({"records": [record(f"pool-{i}", f"pool-{i}")]}, max_records=5)
+            store.capacity_sample.expires_at = 0
+            with pytest.raises(OverflowError):
+                store.intake_served({"records": [record(f"blocked-{i}", f"blocked-{i}")]}, max_records=5)
+        assert legacy.counts() == {"served": 7, "actions": 0}
+        with pytest.raises(OverflowError):
+            legacy.intake_served({"records": [record("legacy", "blocked-legacy")]}, max_records=5)
 
 
 def test_pooled_intake_commits_during_interval_preparation(database, monkeypatch):
@@ -378,7 +383,7 @@ def test_pooled_intake_commits_during_interval_preparation(database, monkeypatch
             exporting.result(timeout=5)
 
 
-def test_counter_tracks_rollback_delete_and_legacy_writer(database):
+def test_counts_track_rollback_delete_and_legacy_writer(database):
     with closing(PostgresStore(database)) as legacy, closing(PooledPostgresStore(database)) as pooled:
         legacy.intake_served({"records": [record()]})
         pooled.intake_actions({"events": [event()]}, "reader", True)
@@ -393,7 +398,7 @@ def test_counter_tracks_rollback_delete_and_legacy_writer(database):
         assert legacy.counts() == {"served": 0, "actions": 0}
 
 
-def test_prune_releases_gate_between_pages_and_updates_counter(database, monkeypatch):
+def test_prune_releases_gate_between_pages_and_counts(database, monkeypatch):
     from contextlib import contextmanager
     import logging_service.postgres as postgres
     monkeypatch.setattr(postgres, "PRUNE_BATCH_SIZE", 2)
@@ -466,3 +471,123 @@ def test_interval_over_500_rows_is_not_split_at_old_page_boundary(database):
         assert len(jobs) == 1 and jobs[0]["row_count"] == 600
         store.prepare_exports((iso(now + 1), iso(now + 2)), "empty-window")
         assert len(store.jobs(True)) == 1
+
+
+def test_inserted_transaction_does_not_block_unrelated_writer(database, monkeypatch):
+    reached, release = threading.Event(), threading.Event()
+    persist = _IntakeSession.persist
+
+    def pause_after_insert(session, *args, **kwargs):
+        result = persist(session, *args, **kwargs)
+        if "slow" in session.readers:
+            reached.set()
+            assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(_IntakeSession, "persist", pause_after_insert)
+    with closing(PooledPostgresStore(database)) as store, ThreadPoolExecutor(max_workers=2) as workers:
+        slow = workers.submit(store.intake_served, {"records": [record("slow", "slow")]})
+        try:
+            assert reached.wait(3)
+            fast = workers.submit(store.intake_served, {"records": [record("fast", "fast")]})
+            assert fast.result(timeout=2)["results"][0]["status"] == "accepted"
+            assert not slow.done()  # A global counter trigger would block fast here.
+        finally:
+            release.set()
+        assert slow.result(timeout=3)["results"][0]["status"] == "accepted"
+
+
+def test_insert_first_preserves_batch_contract_and_atomic_conflict_rollback(database, monkeypatch):
+    from test_batch_intake import exercise_batch
+    monkeypatch.setattr("logging_service.postgres_pool.CAPACITY_SAMPLE_SECONDS", 0)
+    with closing(PooledPostgresStore(database)) as store, closing(PostgresStore(database)) as inspect:
+        with store.session(["reader"]) as session:
+            exercise_batch(session)
+        old = record("other", "existing")
+        store.intake_served({"records": [old]})
+        mismatch = {**old, "article_id": "different"}
+        assert [r["status"] for r in store.intake_served({"records": [mismatch, old]})["results"]] == ["rejected", "duplicate"]
+        with pytest.raises(InputError, match="IMPRESSION_ID_CONFLICT"):
+            store.intake_served({"records": [record("other", "new"), mismatch]}, atomic=True)
+        assert inspect.get("served_records", "impression_id", "new") is None
+
+
+def test_new_rows_do_not_select_existing_ids_and_conflicts_read_after_insert(database, monkeypatch):
+    from logging_service.postgres import Database
+    queries = []
+    execute = Database.execute
+
+    def trace(db, query, values=None):
+        queries.append(query)
+        return execute(db, query, values)
+
+    with closing(PooledPostgresStore(database)) as store:
+        monkeypatch.setattr(Database, "execute", trace)
+        row = record()
+        store.intake_served({"records": [row]})
+        assert not any(q.startswith("SELECT") and "impression_id IN" in q for q in queries)
+        queries.clear()
+        store.intake_served({"records": [row]})
+        insert_at = next(i for i, q in enumerate(queries) if q.startswith("INSERT INTO served_records"))
+        lookup_at = next(i for i, q in enumerate(queries) if q.startswith("SELECT impression_id,canonical_hash"))
+        assert insert_at < lookup_at
+        queries.clear()
+        store.intake_actions({"events": [event()]}, "reader", True)
+        assert not any(q.startswith("SELECT") and "event_id IN" in q for q in queries)
+
+
+def test_global_event_pk_and_conflicting_payloads_keep_original_owner(database):
+    with closing(PooledPostgresStore(database)) as store, ThreadPoolExecutor(max_workers=2) as workers:
+        store.intake_served({"records": [record("first", "first"), record("second", "second")]})
+        click = event("first")
+        rival = {**click, "impression_id": "second"}
+        results = list(workers.map(lambda pair: store.intake_actions(
+            {"events": [pair[1]]}, pair[0], True)["results"][0], [("first", click), ("second", rival)]))
+        assert sum(r["status"] == "accepted" for r in results) == 1
+        assert sum(r.get("code") == "EVENT_ID_CONFLICT" for r in results) == 1
+        winner = 0 if results[0]["status"] == "accepted" else 1
+        reader, saved = [("first", click), ("second", rival)][winner]
+        mismatched = {**saved, "event_type": "like"}
+        result = store.intake_actions({"events": [mismatched, saved, saved]}, reader, True)["results"]
+        assert [r["status"] for r in result] == ["rejected", "duplicate", "duplicate"]
+        assert store.intake_actions({"events": [saved]}, reader, True, source="simulator")["results"][0]["code"] == "EVENT_ID_CONFLICT"
+        assert store.readiness()["actions"] == 1
+
+
+def test_sample_expiry_recovers_after_deletion_and_duplicate_at_capacity(database, monkeypatch):
+    import logging_service.postgres_pool as pool_module
+    now = [100.0]
+    monkeypatch.setattr(pool_module.time, "monotonic", lambda: now[0])
+    with closing(PooledPostgresStore(database)) as store, closing(PostgresStore(database)) as legacy:
+        row = record()
+        store.intake_served({"records": [row]}, max_records=1)
+        now[0] += 2
+        assert store.intake_served({"records": [row]}, max_records=1)["results"][0]["status"] == "duplicate"
+        with pytest.raises(OverflowError):
+            store.intake_served({"records": [record("next", "next")]}, max_records=1)
+        legacy.revoke("reader")
+        legacy.finish_deletion("reader")
+        with pytest.raises(OverflowError):
+            store.intake_served({"records": [record("next", "next")]}, max_records=1)
+        now[0] += 2
+        assert store.intake_served({"records": [record("next", "next")]}, max_records=1)["results"][0]["status"] == "accepted"
+
+
+def test_v1_upgrade_preserves_logs_removes_counter_and_is_repeatable(database):
+    with closing(PostgresStore(database)) as legacy:
+        legacy.intake_served({"records": [record()]})
+        legacy.db.execute("CREATE TABLE inbox_counts(singleton BOOLEAN PRIMARY KEY, served BIGINT, actions BIGINT)")
+        legacy.db.execute("INSERT INTO inbox_counts VALUES(TRUE,1,0)")
+        legacy.db.execute("""CREATE FUNCTION update_inbox_counts() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN UPDATE inbox_counts SET served=served+1; RETURN NULL; END; $$""")
+        legacy.db.execute("CREATE TRIGGER served_inbox_count AFTER INSERT ON served_records FOR EACH ROW EXECUTE FUNCTION update_inbox_counts()")
+        legacy.db.execute("CREATE TRIGGER actions_inbox_count AFTER INSERT ON action_records FOR EACH ROW EXECUTE FUNCTION update_inbox_counts()")
+        legacy.db.execute("UPDATE schema_version SET version=1")
+    with pytest.raises(RuntimeError, match="UNSUPPORTED_POSTGRES_SCHEMA_VERSION"):
+        PostgresStore(database)
+    for _ in range(2):
+        with closing(PostgresStore(database, initialize=True)) as migrated:
+            assert migrated.counts() == {"served": 1, "actions": 0}
+            assert migrated.db.execute("SELECT to_regclass('inbox_counts')").fetchone()[0] is None
+            assert migrated.db.execute("SELECT count(*) FROM pg_trigger WHERE tgname IN ('served_inbox_count','actions_inbox_count')").fetchone()[0] == 0
+            assert migrated.db.execute("SELECT version FROM schema_version").fetchone()[0] == 2
