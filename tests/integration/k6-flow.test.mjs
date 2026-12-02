@@ -150,4 +150,38 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  unavailable=true;const before=actions.size;const bad=await run('outage',1);
  assert.notEqual(bad.code,0);assert.equal(actions.size,before);
  assert.equal(bad.summary.database_verified,false);
+ // Two separate k6 processes restore the encrypted cohort and replay a lost event ACK.
+ unavailable=false;likeFailure=false;alreadyLiked=false;lose=true;
+ const beforeCollection=new Set(actions.keys());
+ await writeFile(patterns,JSON.stringify({metadata:{run_id:'fixture'},sessions:personaIds.map((_,i)=>({session_key:'s'+i,reader_key:'r'+i,offered_article_keys:['a'],clicks:[{article_key:'a'}]}))}));
+ await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:personaIds.map((origin_persona_id,i)=>({reader_key:'r'+i,origin_persona_id})),articles:[{article_key:'a'}]}));
+ const collect=async name=>{
+  const prefix=resolve(dir,name);
+  const child=spawn(process.execPath,['scripts/logging-load/collect.mjs'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:'5',DURATION_SECONDS:'7',COLLECT_MIN_INTERVAL_SECONDS:'1',COLLECT_MAX_INTERVAL_SECONDS:'1',COLLECT_INITIAL_SPREAD_SECONDS:'0',COLLECT_RESUME_SPREAD_SECONDS:'0',COLLECT_NIGHT_MULTIPLIER:'1',LIKE_EVERY:'1',RECOMMEND_EVERY:'1',COLLECT_STATE_DIR:resolve(dir,'collection-state'),COLLECT_STATE_KEY:Buffer.alloc(32,7).toString('base64'),COLLECT_OUTPUT_PREFIX:prefix},stdio:['ignore','pipe','pipe']});
+  let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
+  const kill=setTimeout(()=>child.kill(),15000);const [code]=await once(child,'close');clearTimeout(kill);
+  assert.equal(code,0,output);
+  return JSON.parse(await readFile(prefix+'-state-summary.json','utf8'));
+ };
+ const first=await collect('collection-first'),issuedAfterFirst=issued;
+ assert.equal(first.readers.length,5);assert(first.readers.every(r=>r.reader_id&&r.visits>=1));
+ const second=await collect('collection-resume');
+ assert.equal(second.resumed,true);assert.equal(issued,issuedAfterFirst);
+ assert.deepEqual(second.readers.map(r=>r.reader_id),first.readers.map(r=>r.reader_id));
+ assert(second.readers.every((r,i)=>r.visits>first.readers[i].visits));
+ assert.equal(second.readers.reduce((sum,r)=>sum+r.likes,0),5);
+ assert(duplicate>=2);
+ const collectionEvents=[...actions].filter(([id])=>!beforeCollection.has(id)).map(([,event])=>event);
+ const exposures=collectionEvents.filter(e=>e.event_type==='exposure');
+ assert(exposures.length>=10);
+ for(const event of exposures){
+  assert.equal(event.page_type,'list');assert.equal(event.duration_ms,1000);
+  assert.equal(Date.parse(event.ended_at)-Date.parse(event.event_time),1000);
+ }
+ for(const event of collectionEvents.filter(e=>e.event_type==='article_open')){
+  const exposure=exposures.find(e=>e.impression_id===event.impression_id);
+  assert(exposure,'every new collection click must follow a viewed impression');
+  assert(Date.parse(event.event_time)>=Date.parse(exposure.ended_at));
+ }
+ assert(second.readers.every(r=>r.exposures>=r.clicks));
 });
