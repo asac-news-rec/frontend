@@ -11,7 +11,7 @@
 - 2026-12-02 10:21경부터 재개 시작을 120초에 분산한 180초 실행: 동일 독자 100명·방문 100회, 노출 500건·클릭 104건·좋아요 48건 ACK 확인. 요청 실패·중복·미확인·남은 처리·ID 변경 0건. 모든 클릭 전에 해당 노출 ACK와 1초 열람 종료를 확인했고 클릭 없는 노출은 396건이다. GCS·ML 반영 확인을 대신하지 않는다.
 - 로컬 증거는 `data/collection-pilot-20261201-0727-*`, `data/collection-pilot-resume-20261201-0818-*`, `data/collection-personalization-followup-20261202-*`, `data/collection-exposure-smoke-20261202-0119-*`, `data/collection-exposure-smoke-20261202-0121-*`에 있다. 원본 ID·쿠키·상태·로그는 Git에 포함하지 않는다.
 
-[서버 실행 준비](server-collection.md): 전용 이미지와 재시작 잠금 처리를 추가했다. Airflow DAG는 ML 저장소 #67에서 준비하며, 영속 볼륨·Secret 실제 적용과 서버 1시간/24시간 실행은 아직 하지 않았다.
+[서버 실행 준비](server-collection.md): 전용 이미지, 재시작 잠금, 일시정지 상태의 독립 Kubernetes Job 예시와 기존 독자 상태 누락 차단을 준비했다. Airflow PR #68은 보류 중이다. 영속 볼륨·Secret 실제 적용과 서버 1시간/24시간 실행은 아직 하지 않았다.
 
 ## 가상 노출 행동 (2026-12-02)
 
@@ -103,4 +103,4 @@ k6에는 런타임 PATH/SystemRoot/임시 경로와 BASE_URL·ALLOW_REMOTE_LOAD�
 
 Cloud Run의 임시 파일 시스템만으로 실행 간 쿠키를 유지할 수 없다. 장기 운영 전에 영속 저장소와 단일 실행 보장, 키의 Secret 관리, 작업 상태·실패 알림을 인프라에 구성해야 한다.
 
-Airflow는 수집 작업 시작·상태 확인·종료와 이후 내보내기/피처 갱신/추천 확인을 조정하도록 사용한다. 재시도마다 독자를 새로 만들거나 여러 수집기가 동시에 뜨지 않게 해야 한다. 이 변경에는 Airflow DAG와 Terraform 배포가 포함되지 않는다. 로컬 검증을 운영 24시간 성공으로 해석하지 않는다.
+현재 서버 실행 준비는 독립 Kubernetes Job 예시를 기준으로 하며 실행 방식은 infra #99에서 확정한다. 재시도마다 독자를 새로 만들거나 여러 수집기가 동시에 뜨지 않게 해야 한다. 서버에서는 `COLLECT_REQUIRE_EXISTING=1`로 이전된 전체 독자 상태를 확인한다. 이 변경에는 Airflow DAG와 Terraform 배포가 포함되지 않는다. 로컬 검증을 운영 24시간 성공으로 해석하지 않는다.

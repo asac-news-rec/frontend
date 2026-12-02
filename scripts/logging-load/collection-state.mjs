@@ -15,7 +15,7 @@ export function replaceCheckpoint(temp,target,rename=renameSync,pause=ms=>Atomic
  }
 }
 
-export function openCollectionState({directory,lockDirectory=directory,key,fingerprint,readers,initialSpreadMs,resumeSpreadMs=60000,now=Date.now}){
+export function openCollectionState({directory,lockDirectory=directory,key,fingerprint,readers,initialSpreadMs,resumeSpreadMs=60000,requireExisting=false,now=Date.now}){
  if(!Buffer.isBuffer(key)||key.length!==32)throw new Error('STATE_KEY_MUST_BE_32_BYTES');
  mkdirSync(directory,{recursive:true,mode:0o700});
  // Container entrypoint holds a filesystem flock for the entire process tree.
@@ -57,6 +57,7 @@ export function openCollectionState({directory,lockDirectory=directory,key,finge
  };
  try{
   const resumed=existsSync(join(directory,'meta.enc'));
+  if(requireExisting&&!resumed)throw new Error('EXISTING_COLLECTION_STATE_REQUIRED');
   const meta=resumed?read('meta.enc'):{version:1,run_id:randomUUID(),fingerprint,readers,created_at:now()};
   if(meta.fingerprint!==fingerprint||meta.readers!==readers)throw new Error('STATE_CONFIGURATION_MISMATCH');
   if(!resumed)write('meta.enc',meta);
@@ -80,6 +81,18 @@ export function openCollectionState({directory,lockDirectory=directory,key,finge
    const next={...value,revision:old.revision+1};
    write(`reader-${slot}.enc`,next);cache.set(slot,structuredClone(next));return next.revision;
   };
+  // Server migration must never silently replace a missing reader with a new identity.
+  // Validate every decrypted checkpoint before the caller writes or sends anything.
+  if(requireExisting){
+   const identities=new Set();
+   for(let slot=0;slot<readers;slot++){
+    if(!existsSync(join(directory,`reader-${slot}.enc`)))throw new Error('EXISTING_READER_STATE_REQUIRED');
+    const saved=get(slot);
+    if(typeof saved.reader_id!=='string'||!saved.reader_id||!saved.cookies||Object.keys(saved.cookies).length===0)throw new Error('EXISTING_READER_IDENTITY_REQUIRED');
+    if(identities.has(saved.reader_id))throw new Error('DUPLICATE_READER_IDENTITY');
+    identities.add(saved.reader_id);
+   }
+  }
   const summary=()=>({run_id:meta.run_id,configured_readers:readers,resumed,readers:Array.from({length:readers},(_,slot)=>{
    const r=get(slot);return {reader_slot:slot,reader_id:r.reader_id,visits:r.visits,clicks:r.clicks,likes:r.likes,exposures:r.exposures??0,next_at:r.next_at,pending:r.pending?.kind??null,inflight:r.queue!==null};
   })});

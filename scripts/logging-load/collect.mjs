@@ -30,7 +30,7 @@ const prefix=resolve(process.env.COLLECT_OUTPUT_PREFIX||`data/collection-${new D
 const files={audit:prefix+'-audit.jsonl',summary:prefix+'-summary.json',stateSummary:prefix+'-state-summary.json'};
 if(Object.values(files).some(existsSync))throw new Error('OUTPUT_ALREADY_EXISTS');
 mkdirSync(dirname(prefix),{recursive:true});
-const state=openCollectionState({directory:resolve(process.env.COLLECT_STATE_DIR),lockDirectory:process.env.COLLECT_LOCK_DIR,key:Buffer.from(keyText,'base64'),fingerprint,readers,initialSpreadMs:spread*1000,resumeSpreadMs:resumeSpread*1000});
+const state=openCollectionState({directory:resolve(process.env.COLLECT_STATE_DIR),lockDirectory:process.env.COLLECT_LOCK_DIR,key:Buffer.from(keyText,'base64'),fingerprint,readers,initialSpreadMs:spread*1000,resumeSpreadMs:resumeSpread*1000,requireExisting:process.env.COLLECT_REQUIRE_EXISTING==='1'});
 const collectionSource=collectorToken?'simulator':'browser';
 try{
  for(let slot=0;slot<readers;slot++){

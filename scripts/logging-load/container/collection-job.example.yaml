@@ -1,0 +1,88 @@
+# Review example only. infra owns actual resources and the final cluster/namespace.
+# Replace the image with the published registry image@sha256:digest.
+# Create suspended; never unsuspend before the deployment gates in server-collection.md.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: behavior-collector-
+  namespace: airflow
+  labels:
+    app.kubernetes.io/name: behavior-collector
+spec:
+  suspend: true
+  completions: 1
+  parallelism: 1
+  backoffLimit: 0
+  activeDeadlineSeconds: 4500
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: behavior-collector
+    spec:
+      restartPolicy: Never
+      serviceAccountName: behavior-collector
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: collector
+          image: REPLACE_WITH_COLLECTOR_IMAGE_DIGEST
+          imagePullPolicy: IfNotPresent
+          # Do not override command/args: the image's tini + flock entrypoint is required.
+          env:
+            - {name: BASE_URL, value: 'https://news-feed-981523912705.asia-northeast3.run.app'}
+            - {name: ALLOW_REMOTE_LOAD, value: '1'}
+            - {name: PATTERNS, value: /collection/inputs/patterns.json}
+            - {name: MAPPING, value: /collection/inputs/mapping.json}
+            - {name: VUS, value: '100'}
+            - {name: LIKE_EVERY, value: '3'}
+            - {name: RECOMMEND_EVERY, value: '0'}
+            - {name: DURATION_SECONDS, value: '3600'}
+            - {name: COLLECT_MIN_INTERVAL_SECONDS, value: '1500'}
+            - {name: COLLECT_MAX_INTERVAL_SECONDS, value: '2100'}
+            - {name: COLLECT_INITIAL_SPREAD_SECONDS, value: '1500'}
+            - {name: COLLECT_RESUME_SPREAD_SECONDS, value: '120'}
+            - {name: COLLECT_NIGHT_MULTIPLIER, value: '3'}
+            - {name: COLLECT_STATE_DIR, value: /collection/state}
+            - {name: COLLECT_OUTPUT_DIR, value: /collection/reports}
+            - {name: COLLECT_KEY_FILE, value: /var/run/collector-key/state.key}
+            - {name: COLLECT_SIMULATOR_TOKEN_FILE, value: /var/run/collector-auth/token}
+            - {name: COLLECT_REQUIRE_EXISTING, value: '1'}
+            - {name: COLLECT_VERIFY_AFTER, value: '1'}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: '1', memory: 1Gi}
+          volumeMounts:
+            - {name: collection, mountPath: /collection}
+            - {name: key, mountPath: /var/run/collector-key, readOnly: true}
+            - {name: simulator-auth, mountPath: /var/run/collector-auth, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: collection
+          persistentVolumeClaim: {claimName: behavior-collector-state}
+        - name: key
+          secret:
+            secretName: behavior-collector-key
+            defaultMode: 0440
+            items:
+              - {key: state.key, path: state.key}
+        - name: simulator-auth
+          secret:
+            secretName: behavior-collector-simulator
+            defaultMode: 0440
+            items:
+              - {key: token, path: token}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi

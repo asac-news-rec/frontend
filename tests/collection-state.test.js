@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,readFileSync,mkdirSync} from 'node:fs';
+import {mkdtempSync,readFileSync,mkdirSync,existsSync} from 'node:fs';
 import {resolve,join} from 'node:path';
 import {openCollectionState,replaceCheckpoint} from '../scripts/logging-load/collection-state.mjs';
 mkdirSync(resolve('data'),{recursive:true});
@@ -54,4 +54,40 @@ test('container checkpoint resumes with a different ephemeral PID lock directory
  const second=openCollectionState({...options,lockDirectory:mkdtempSync(resolve('data/collection-pod-two-'))});
  try{assert.equal(second.get(0).reader_id,'fixture-reader');assert.equal(second.get(0).pending.event.event_id,'same-id');}
  finally{second.close();}
+});
+
+test('server migration rejects empty or partial state without creating replacement readers',()=>{
+ const directory=mkdtempSync(resolve('data/collection-migration-'));
+ const options={directory,key:Buffer.alloc(32,12),fingerprint:'migration',readers:2,initialSpreadMs:0};
+ assert.throws(()=>openCollectionState({...options,requireExisting:true}),/EXISTING_COLLECTION_STATE_REQUIRED/);
+ assert.equal(existsSync(join(directory,'meta.enc')),false);
+ assert.equal(existsSync(join(directory,'writer.lock')),false);
+ const first=openCollectionState(options);
+ first.save(0,{...first.get(0),reader_id:'reader-a',cookies:{news_reader:'cookie-a'}});first.close();
+ const before=readFileSync(join(directory,'reader-0.enc'),'utf8');
+ assert.throws(()=>openCollectionState({...options,requireExisting:true}),/EXISTING_READER_STATE_REQUIRED/);
+ assert.equal(readFileSync(join(directory,'reader-0.enc'),'utf8'),before);
+ assert.equal(existsSync(join(directory,'reader-1.enc')),false);
+ assert.equal(existsSync(join(directory,'writer.lock')),false);
+ const finish=openCollectionState(options);
+ finish.save(1,{...finish.get(1),reader_id:'reader-b',cookies:{news_reader:'cookie-b'},pending:{kind:'event',event:{event_id:'same-event'}}});finish.close();
+ const restored=openCollectionState({...options,requireExisting:true});
+ try{assert.equal(restored.get(1).pending.event.event_id,'same-event');assert.equal(restored.get(0).reader_id,'reader-a');}
+ finally{restored.close();}
+ assert.equal(readFileSync(join(directory,'reader-0.enc'),'utf8'),before);
+});
+
+test('server migration rejects lost cookies, duplicate identities and wrong encryption key',()=>{
+ for(const kind of ['cookies','duplicate','key']){
+  const directory=mkdtempSync(resolve('data/collection-migration-invalid-'));
+  const options={directory,key:Buffer.alloc(32,13),fingerprint:'migration',readers:2,initialSpreadMs:0};
+  const first=openCollectionState(options);
+  for(let slot=0;slot<2;slot++)first.save(slot,{...first.get(slot),reader_id:kind==='duplicate'?'same-reader':`reader-${slot}`,cookies:kind==='cookies'?{}:{news_reader:'cookie'}});
+  first.close();
+  const before=readFileSync(join(directory,'reader-0.enc'),'utf8');
+  const attempt=()=>openCollectionState({...options,requireExisting:true,key:kind==='key'?Buffer.alloc(32,14):options.key});
+  if(kind==='key')assert.throws(attempt);else assert.throws(attempt,kind==='cookies'?/EXISTING_READER_IDENTITY_REQUIRED/:/DUPLICATE_READER_IDENTITY/);
+  assert.equal(existsSync(join(directory,'writer.lock')),false);
+  assert.equal(readFileSync(join(directory,'reader-0.enc'),'utf8'),before);
+ }
 });
