@@ -1,8 +1,8 @@
 # 행동 로깅 서버: FastAPI + PostgreSQL + GCS
 
-기존 ACK·원본 형식을 유지하는 선택형 연결 풀/독자별 잠금은
+기존 ACK·원본 형식을 유지하는 INSERT 우선 연결 풀 수신과 스키마 v2 전환은
 [PostgreSQL 수집 동시성 개선](../../docs/logging-server/postgres-concurrency.md)을 참고합니다.
-`LOGGING_POSTGRES_POOL_ENABLED=true`로 선택하며 기본값은 기존 경로입니다.
+`LOGGING_POSTGRES_POOL_ENABLED=true`로 선택하며 기본값은 기존 경로입니다. v2는 이벤트별 락과 공용 카운터 갱신을 제거합니다. 구 API/worker를 배출한 뒤 함께 전환해야 하며 이전 v1 이미지로 즉시 롤백할 수 없습니다.
 
 Cloud Run 최초 생성, 배포 workflow와 Airflow 검증 순서는
 [Cloud Run 배포 절차](../../docs/logging-server/cloud-run-deployment.md)를 따릅니다.
@@ -60,7 +60,7 @@ Compose는 PostgreSQL, GCS 에뮬레이터, 버킷 초기화와 API를 실행합
 | GCS_PREFIX | 선택적 경로 prefix. 기본 빈 문자열 |
 | LOGGING_HOST / LOGGING_PORT | API 기본 127.0.0.1 / 4195 |
 | LOGGING_FLUSH_MS | SQLite 로컬 시험의 내보내기 주기. 기본 30000, 최소 100 |
-| LOGGING_MAX_RECORDS | served+actions 총 보관 행 수. 기본 100000 |
+| LOGGING_MAX_RECORDS | 기본 100000. 풀 모드는 1초 COUNT 표본 기반 과부하 기준(동시 수신 시 초과 가능), 직렬/SQLite 모드는 정확한 상한 |
 
 `LOGGING_STORE` 기본값은 postgres이며 DSN이 없으면 시작을 거절합니다. 운영 환경에서 STORAGE_EMULATOR_HOST는 설정하지 않습니다. Cloud SQL은 인프라의 Auth Proxy/보안 접속 경로를 이용하며 공용 허용 네트워크를 자동 개방하지 않습니다.
 
@@ -226,6 +226,6 @@ prepared 작업이 남아 있는 동안 GCS_BUCKET/GCS_PREFIX를 바꾸지 않�
 
 ### 작업 브랜치의 DB 병목 개선
 
-Airflow 구간 SELECT와 서버 커서 조회, 풀 수신과 export 준비의 공유 잠금, 트랜잭션 보관 건수 카운터를 추가했습니다. 내보내기 500행 분할은 제거하고 삭제 배치만 별도로 유지합니다.
+과거 v1에서는 Airflow 구간 SELECT와 서버 커서 조회, 풀 수신과 export 준비의 공유 잠금, 트랜잭션 보관 건수 카운터를 추가했습니다. 현재 v2는 공유 잠금은 유지하고 카운터는 제거했습니다. 내보내기 500행 분할은 제거하고 삭제 배치만 별도로 유지합니다.
 기존 운영 배포 완료를 의미하지 않습니다. 초기화/권한 갱신 순서와 검증 한계는
 [동시성 문서](../../docs/logging-server/postgres-concurrency.md)의 첫 절을 확인하세요.

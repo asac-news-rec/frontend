@@ -91,9 +91,9 @@ class PostgresStore(Store):
         ).fetchone()
         return result["table_name"] is not None
 
-    def _check_schema_version(self):
+    def _check_schema_version(self, *, migrating=False):
         versions = self.connection.execute("SELECT version FROM schema_version").fetchall()
-        if [row["version"] for row in versions] != [1]:
+        if [row["version"] for row in versions] not in ([[1], [2]] if migrating else [[2]]):
             raise RuntimeError("UNSUPPORTED_POSTGRES_SCHEMA_VERSION")
 
     def _initialize_schema(self):
@@ -101,7 +101,7 @@ class PostgresStore(Store):
             self.connection.execute("SELECT pg_advisory_xact_lock(%s)", (INTAKE_LOCK,))
             self.connection.execute("CREATE SCHEMA IF NOT EXISTS behavior_logging")
             if self._schema_exists():
-                self._check_schema_version()
+                self._check_schema_version(migrating=True)
             self.connection.execute((Path(__file__).parent / "postgres.sql").read_text(encoding="utf-8"))
 
     @contextmanager
@@ -282,7 +282,8 @@ class PostgresStore(Store):
 
 
 def postgres_counts(db):
-    row = db.execute("SELECT served, actions FROM inbox_counts WHERE singleton=TRUE").fetchone()
-    if row is None:
-        raise RuntimeError("POSTGRES_COUNTER_NOT_INITIALIZED")
+    # Exact read-only snapshot for readiness/legacy intake. Pooled admission samples
+    # this once per second instead of updating a single counter on every row write.
+    row = db.execute("SELECT (SELECT count(*) FROM served_records) AS served, "
+                     "(SELECT count(*) FROM action_records) AS actions").fetchone()
     return {"served": row["served"], "actions": row["actions"]}
