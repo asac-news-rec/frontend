@@ -1,5 +1,6 @@
 import os
 import json
+import multiprocessing
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -545,6 +546,8 @@ def test_global_event_pk_and_conflicting_payloads_keep_original_owner(database):
             {"events": [pair[1]]}, pair[0], True)["results"][0], [("first", click), ("second", rival)]))
         assert sum(r["status"] == "accepted" for r in results) == 1
         assert sum(r.get("code") == "EVENT_ID_CONFLICT" for r in results) == 1
+        rejected = next(r for r in results if r["status"] == "rejected")
+        assert rejected == {"event_id": click["event_id"], "status": "rejected", "code": "EVENT_ID_CONFLICT"}
         winner = 0 if results[0]["status"] == "accepted" else 1
         reader, saved = [("first", click), ("second", rival)][winner]
         mismatched = {**saved, "event_type": "like"}
@@ -591,3 +594,100 @@ def test_v1_upgrade_preserves_logs_removes_counter_and_is_repeatable(database):
             assert migrated.db.execute("SELECT to_regclass('inbox_counts')").fetchone()[0] is None
             assert migrated.db.execute("SELECT count(*) FROM pg_trigger WHERE tgname IN ('served_inbox_count','actions_inbox_count')").fetchone()[0] == 0
             assert migrated.db.execute("SELECT version FROM schema_version").fetchone()[0] == 2
+
+
+def _sampled_process(database_url, process_index, messages, release):
+    # Freeze one sample window so process startup/scheduler latency cannot change
+    # the concurrency scenario. Production's window is one second, not 60.
+    import logging_service.postgres_pool as pool_module
+    pool_module.CAPACITY_SAMPLE_SECONDS = 60
+    with closing(PooledPostgresStore(database_url, pool_size=1)) as store:
+        with store.session() as session:
+            assert store.capacity_sample.read(session.db) == 0
+        messages.put("ready")
+        assert release.wait(10)
+        statuses = []
+        for i in range(3):
+            statuses.append(store.intake_served({"records": [record(
+                f"process-{process_index}", f"process-{process_index}-{i}")]}, max_records=2)["results"][0]["status"])
+        store.capacity_sample.expires_at = 0
+        try:
+            store.intake_served({"records": [record(f"process-{process_index}", f"blocked-{process_index}")]}, max_records=2)
+        except OverflowError:
+            messages.put(statuses + ["full"])
+        else:
+            raise AssertionError("fresh snapshot must reject")
+
+
+def test_independent_processes_reuse_stale_samples_then_reject(database):
+    context = multiprocessing.get_context("spawn")
+    messages, release = context.Queue(), context.Event()
+    processes = [context.Process(target=_sampled_process, args=(database, i, messages, release)) for i in range(2)]
+    try:
+        for process in processes:
+            process.start()
+        assert [messages.get(timeout=15) for _ in processes] == ["ready", "ready"]
+        release.set()
+        assert [messages.get(timeout=15) for _ in processes] == [["accepted"] * 3 + ["full"]] * 2
+        for process in processes:
+            process.join(timeout=10)
+            assert process.exitcode == 0
+        with closing(PostgresStore(database)) as store:
+            assert store.counts() == {"served": 6, "actions": 0}
+    finally:
+        release.set()
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+        messages.close()
+        messages.join_thread()
+
+
+def test_pk_waiting_for_rollback_inserts_instead_of_reporting_duplicate(database):
+    with closing(PooledPostgresStore(database)) as first, closing(PooledPostgresStore(database)) as second, ThreadPoolExecutor(max_workers=1) as workers:
+        row = record("first", "shared")
+        rival = {**row, "reader_id": "second"}
+        with pytest.raises(RuntimeError, match="rollback first writer"):
+            with first.session(["first"]) as session:
+                with session.transaction():
+                    session.intake_served({"records": [row]})
+                    writer_pid = session.connection.info.backend_pid
+                    pending = workers.submit(second.intake_served, {"records": [rival]})
+                    # Verify a real PostgreSQL PK wait rather than a scheduler delay.
+                    deadline = time.monotonic() + .8
+                    while True:
+                        blocked = session.connection.execute(
+                            "SELECT count(*) AS n FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                            (writer_pid,)).fetchone()["n"]
+                        if blocked:
+                            break
+                        assert time.monotonic() < deadline
+                        time.sleep(.01)
+                    assert not pending.done()
+                    raise RuntimeError("rollback first writer")
+        assert pending.result(timeout=3)["results"] == [{"impression_id": "shared", "status": "accepted"}]
+        with closing(PostgresStore(database)) as inspect:
+            assert inspect.get("served_records", "impression_id", "shared")["reader_id"] == "second"
+
+
+def test_cross_reader_served_conflict_does_not_echo_stored_payload(database):
+    with closing(PooledPostgresStore(database)) as store:
+        row = record("private-owner", "shared", score=.123, model_version="private-model")
+        store.intake_served({"records": [row]})
+        assert store.intake_served({"records": [{**row, "reader_id": "caller"}]}) == {
+            "results": [{"impression_id": "shared", "status": "rejected", "code": "IMPRESSION_ID_CONFLICT"}]}
+
+
+def test_capacity_refresh_timeout_returns_503_and_retry_commits_once(database):
+    config = Settings("pool-test-token-not-a-real-secret", database_url=database, postgres_pool_enabled=True)
+    with TestClient(create_app(config), raise_server_exceptions=False) as client:
+        client.headers["Authorization"] = "Bearer " + config.token
+        body = {"records": [record()]}
+        with client.app.state.store.capacity_sample.lock:
+            response = client.post("/internal/served", json=body)
+            assert response.status_code == 503
+            assert response.json() == {"error": "STORAGE_UNAVAILABLE"}
+        assert client.app.state.store.readiness()["served"] == 0
+        assert client.post("/internal/served", json=body).json()["results"][0]["status"] == "accepted"
+        assert client.post("/internal/served", json=body).json()["results"][0]["status"] == "duplicate"

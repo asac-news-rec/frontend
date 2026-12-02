@@ -19,6 +19,7 @@ from .store import Store
 logger = logging.getLogger(__name__)
 READER_NAMESPACE = 2700201
 CAPACITY_SAMPLE_SECONDS = 1.0
+CAPACITY_SAMPLE_WAIT_SECONDS = 0.1
 
 
 class CapacitySample:
@@ -29,11 +30,17 @@ class CapacitySample:
         self.total = 0
 
     def read(self, db):
-        with self.lock:
+        # Do not pin every pooled connection behind a slow COUNT. The API maps
+        # this timeout to retryable STORAGE_UNAVAILABLE; never reuse expired data.
+        if not self.lock.acquire(timeout=CAPACITY_SAMPLE_WAIT_SECONDS):
+            raise TimeoutError("CAPACITY_SAMPLE_BUSY")
+        try:
             if time.monotonic() >= self.expires_at:
                 self.total = sum(postgres_counts(db).values())
                 self.expires_at = time.monotonic() + CAPACITY_SAMPLE_SECONDS
             return self.total
+        finally:
+            self.lock.release()
 
 
 def lock_key(value):
