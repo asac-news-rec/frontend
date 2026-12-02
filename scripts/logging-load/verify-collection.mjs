@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {origin} from './model.mjs';
 import {interestCategories} from './interest.mjs';
 import {openCollectionState} from './collection-state.mjs';
+import {simulatorToken} from './simulator-auth.mjs';
 
 export function auditCounts(rows){
  const intents=new Map(rows.filter(r=>r.kind==='event_intent').map(r=>[r.event.event_id,r.event.event_type]));
@@ -20,6 +21,7 @@ export function auditCounts(rows){
 
 export async function verifyCollection(env=process.env){
  const base=origin(env.BASE_URL,env.ALLOW_REMOTE_LOAD),prefix=resolve(env.COLLECT_OUTPUT_PREFIX);
+ const collectorToken=simulatorToken(env,base);
  const summary=JSON.parse(readFileSync(prefix+'-state-summary.json','utf8'));
  const rows=readFileSync(prefix+'-audit.jsonl','utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
  const report={created_at:new Date().toISOString(),run_id:summary.run_id,collection_exit_code:summary.exit_code,
@@ -44,7 +46,7 @@ export async function verifyCollection(env=process.env){
  const controls=new Map();
  async function post(path,cookies,body){
   const response=await fetch(base+path,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
-   headers:{Origin:base,'Content-Type':'application/json',Cookie:Object.entries(cookies).map(([k,v])=>`${k}=${v}`).join('; ')},
+   headers:{Origin:base,'Content-Type':'application/json',Cookie:Object.entries(cookies).map(([k,v])=>`${k}=${v}`).join('; '),...(collectorToken?{'X-News-Simulator-Token':collectorToken}:{})},
    body:body===undefined?undefined:JSON.stringify(body)});
   for(const line of response.headers.getSetCookie()){
    const pair=line.split(';',1)[0],i=pair.indexOf('=');

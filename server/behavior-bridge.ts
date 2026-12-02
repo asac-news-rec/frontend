@@ -5,13 +5,21 @@ import {newsReaderCookie} from './backend-proxy.js';
 
 import {createLoggingSender,type LoggingConfig} from './logging-client.js';
 export type {LoggingConfig} from './logging-client.js';
-interface Session {readerId:string;expires:number}
+interface Session {readerId:string;expires:number;source?:'browser'|'simulator'}
 export function createBehaviorBridge(origin:string,backendUrl:string|undefined,config?:LoggingConfig){
  if(config&&config.token.length<24)throw new Error('LOGGING_TOKEN_MIN_24_CHARS');
+ if(config?.simulatorToken&&(!/^[A-Za-z0-9_-]{32,128}$/.test(config.simulatorToken)||config.simulatorToken===config.token))throw new Error('INVALID_SIMULATOR_TOKEN');
+ const requestSource=(req:IncomingMessage):'browser'|'simulator'|undefined=>{
+  const supplied=req.headers['x-news-simulator-token'];
+  if(supplied===undefined)return 'browser';
+  const expected=config?.simulatorToken;
+  if(!expected||typeof supplied!=='string'||Buffer.byteLength(supplied)!==Buffer.byteLength(expected)||!timingSafeEqual(Buffer.from(supplied),Buffer.from(expected)))return;
+  return 'simulator';
+ };
  const proofName='news_behavior_reader';
  const sign=(payload:string,name:string,readerCookie='')=>createHmac('sha256',config!.token).update(name+'\0'+payload+(readerCookie?'\0'+readerCookie:'')).digest('base64url');
- const cookie=(name:string,readerId:string,readerCookie='')=>{
-  const payload=Buffer.from(JSON.stringify({readerId,expires:Date.now()+30*86400000})).toString('base64url');
+ const cookie=(name:string,readerId:string,readerCookie='',source:'browser'|'simulator'='browser')=>{
+  const payload=Buffer.from(JSON.stringify({readerId,expires:Date.now()+30*86400000,source})).toString('base64url');
   return `${name}=${payload}.${sign(payload,name,readerCookie)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000${new URL(origin).protocol==='https:'?'; Secure':''}`;
  };
  const current=(req:IncomingMessage,name='news_behavior')=>{
@@ -35,6 +43,8 @@ export function createBehaviorBridge(origin:string,backendUrl:string|undefined,c
   },
   async onFeed(req:IncomingMessage,payload:unknown){
    if(!config)return;
+   const source=requestSource(req);
+   if(!source||(current(req)?.source??'browser')!==source)throw new CollectionError('READER_PROOF_INVALID');
    const session=current(req,proofName);
    if(!session||current(req)?.readerId!==session.readerId)throw new CollectionError('READER_PROOF_INVALID');
    type ModelMetadata={model_version?:unknown;features_as_of?:unknown};
@@ -62,7 +72,9 @@ export function createBehaviorBridge(origin:string,backendUrl:string|undefined,c
   async handle(req:IncomingMessage,res:ServerResponse,pathname:string){
    if(!pathname.startsWith('/api/behavior/'))return false;
    const reply=(code:number,body:unknown)=>{res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(body));return true;};
-   if(pathname==='/api/behavior/status'&&req.method==='GET')return reply(200,{enabled:Boolean(config)});
+   const source=requestSource(req);
+   if(!source)return reply(403,{error:'SIMULATOR_AUTH_REQUIRED'});
+   if(pathname==='/api/behavior/status'&&req.method==='GET')return reply(200,{enabled:Boolean(config),source});
    if(!config)return reply(404,{error:'LOGGING_DISABLED'});
    if(req.method!=='POST')return reply(405,{error:'METHOD_NOT_ALLOWED'});
    if(req.headers.origin!==origin)return reply(403,{error:'ORIGIN_REJECTED'});
@@ -75,16 +87,18 @@ export function createBehaviorBridge(origin:string,backendUrl:string|undefined,c
     const old=current(req);
     const proof=current(req,proofName);
     if(proof?.readerId!==body.reader_id)return reply(403,{error:'READER_PROOF_REQUIRED'});
-    if(old?.readerId!==body.reader_id)res.setHeader('Set-Cookie',cookie('news_behavior',body.reader_id));
-    return reply(200,{reader_id:body.reader_id});
+    if(old?.readerId===body.reader_id&&old?.source==='simulator'&&source!=='simulator')return reply(403,{error:'SIMULATOR_AUTH_REQUIRED'});
+    if(old?.readerId!==body.reader_id||(old?.source??'browser')!==source)res.setHeader('Set-Cookie',cookie('news_behavior',body.reader_id,'',source));
+    return reply(200,{reader_id:body.reader_id,source});
    }
    if(pathname!=='/api/behavior/events')return reply(404,{error:'NOT_FOUND'});
    const session=current(req);if(!session)return reply(403,{error:'SESSION_REQUIRED'});
+   if((session.source??'browser')!==source)return reply(403,{error:'SESSION_SOURCE_MISMATCH'});
    if(req.headers['content-type']?.split(';')[0]!=='application/json')return reply(415,{error:'JSON_REQUIRED'});
    const chunks:Buffer[]=[];let size=0;
    for await(const chunk of req){size+=chunk.length;if(size>262144)return reply(413,{error:'BODY_TOO_LARGE'});chunks.push(chunk);}
    let body;try{body=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{return reply(400,{error:'INVALID_JSON'});}
-   try{return reply(200,await send!('/events',body,session.readerId));}catch{return reply(503,{error:'LOGGING_UNAVAILABLE'});}
+   try{return reply(200,{...await send!('/events',body,session.readerId,undefined,source),source});}catch{return reply(503,{error:'LOGGING_UNAVAILABLE'});}
   }
  };
 }

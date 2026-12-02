@@ -17,7 +17,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  await writeFile(patterns,JSON.stringify({metadata:{run_id:'fixture'},sessions:[{session_key:'s',reader_key:'r',offered_article_keys:['a'],clicks:[{article_key:'a'}]}]}));
  await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:[{reader_key:'r',origin_persona_id:'synthetic-tech'}],articles:[{article_key:'a'}]}));
  const listen=async server=>{server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(r=>server.close(r)));return `http://127.0.0.1:${server.address().port}`;};
- const token=randomUUID(),secret=randomUUID();let issued=0,lose=true,unavailable=false,duplicate=0;
+ const token=randomUUID(),secret=randomUUID(),simulatorToken='fixture-simulator-token-1234567890';let issued=0,lose=true,unavailable=false,duplicate=0,expectedSource='browser';
  const offered=new Map(),actions=new Map(),feedReaders=[],likes=new Set(),interests=new Map();
  const categories=['테크·과학','스포츠','문화','사회','건강'];
  let likeRequests=0,likeFailure=false,alreadyLiked=false,recommendationEmpty=false,recommendationUnavailable=false;
@@ -32,7 +32,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
    for(const row of body.records)offered.set(row.impression_id,row);
    return reply(res,200,{results:body.records.map(r=>({impression_id:r.impression_id,status:'accepted'}))});
   }
-  assert.equal(req.url,'/events');assert.equal(req.headers['x-news-source'],'browser');
+  assert.equal(req.url,'/events');assert.equal(req.headers['x-news-source'],expectedSource);
   const results=body.events.map(e=>{
    assert.equal(offered.get(e.impression_id)?.reader_id,req.headers['x-news-reader']);
    const old=actions.get(e.event_id);if(old){assert.deepEqual(old,e);duplicate++;}else actions.set(e.event_id,e);
@@ -69,7 +69,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  }));
  const reserve=createServer();reserve.listen(0,'127.0.0.1');await once(reserve,'listening');const port=reserve.address().port;await new Promise(r=>reserve.close(r));
  const base=`http://127.0.0.1:${port}`;
- const web=createDevServer({root,origin:base,backendBaseUrl:backend,logging:{url:logging,token}});
+ const web=createDevServer({root,origin:base,backendBaseUrl:backend,logging:{url:logging,token,simulatorToken}});
  web.listen(port,'127.0.0.1');await once(web,'listening');t.after(()=>new Promise(r=>web.close(r)));
  const run=async(name,visits,mode='smoke',selection='rank',likeEvery='0',overrides={})=>{
   const summary=resolve(dir,name+'.json');
@@ -153,11 +153,12 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  // Two separate k6 processes restore the encrypted cohort and replay a lost event ACK.
  unavailable=false;likeFailure=false;alreadyLiked=false;lose=true;
  const beforeCollection=new Set(actions.keys());
+ expectedSource='simulator';
  await writeFile(patterns,JSON.stringify({metadata:{run_id:'fixture'},sessions:personaIds.map((_,i)=>({session_key:'s'+i,reader_key:'r'+i,offered_article_keys:['a'],clicks:[{article_key:'a'}]}))}));
  await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:personaIds.map((origin_persona_id,i)=>({reader_key:'r'+i,origin_persona_id})),articles:[{article_key:'a'}]}));
  const collect=async name=>{
   const prefix=resolve(dir,name);
-  const child=spawn(process.execPath,['scripts/logging-load/collect.mjs'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:'5',DURATION_SECONDS:'7',COLLECT_MIN_INTERVAL_SECONDS:'1',COLLECT_MAX_INTERVAL_SECONDS:'1',COLLECT_INITIAL_SPREAD_SECONDS:'0',COLLECT_RESUME_SPREAD_SECONDS:'0',COLLECT_NIGHT_MULTIPLIER:'1',LIKE_EVERY:'1',RECOMMEND_EVERY:'1',COLLECT_STATE_DIR:resolve(dir,'collection-state'),COLLECT_STATE_KEY:Buffer.alloc(32,7).toString('base64'),COLLECT_OUTPUT_PREFIX:prefix},stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.execPath,['scripts/logging-load/collect.mjs'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:'5',DURATION_SECONDS:'7',COLLECT_MIN_INTERVAL_SECONDS:'1',COLLECT_MAX_INTERVAL_SECONDS:'1',COLLECT_INITIAL_SPREAD_SECONDS:'0',COLLECT_RESUME_SPREAD_SECONDS:'0',COLLECT_NIGHT_MULTIPLIER:'1',LIKE_EVERY:'1',RECOMMEND_EVERY:'1',COLLECT_SIMULATOR_TOKEN:simulatorToken,COLLECT_STATE_DIR:resolve(dir,'collection-state'),COLLECT_STATE_KEY:Buffer.alloc(32,7).toString('base64'),COLLECT_OUTPUT_PREFIX:prefix},stdio:['ignore','pipe','pipe']});
   let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
   const kill=setTimeout(()=>child.kill(),15000);const [code]=await once(child,'close');clearTimeout(kill);
   assert.equal(code,0,output);

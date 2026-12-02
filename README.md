@@ -133,6 +133,8 @@ git diff --check
 
 `LOGGING_URL`과 서버용 `LOGGING_TOKEN`을 설정하면 기본 백엔드 화면에서 목록 노출·기사 열기·좋아요/취소를 수집합니다. 같은 출처 프록시가 독자를 확인하고 FastAPI가 PostgreSQL 커밋 후 응답합니다. 별도 worker가 발생 시각 KST 5분 구간 JSONL을 GCS에 저장합니다. 테이블 시간 파티션은 만들지 않습니다. [전체 실행 및 제한](services/logging-server/README.md), [인프라 연동 계약](docs/logging-server/postgresql-gcs-integration.md)을 참고하세요.
 
+관심사 지속 수집기는 별도 `COLLECTOR_SIMULATOR_TOKEN` 인증으로 actions를 `source=simulator`로 기록합니다. 원격 실행에는 수집기 Secret 파일 `COLLECT_SIMULATOR_TOKEN_FILE`이 필요합니다. [인증·데이터 정책과 배포 전제](docs/behavior-collection/simulator-auth.md)를 확인하세요. 운영 배포와 ML 학습·평가 제외 반영은 아직 별도 확인이 필요합니다.
+
 ## v1·상세 조회 전환과 배포 순서
 
 백엔드 PR #9가 반영된 API를 먼저 배포한 뒤 이 프런트를 배포합니다. 새 `/api/v1/news/feed`에는 본문이 없고, 상세 `GET /api/v1/news/{article_id}`의 `content.paragraphs`에서 읽습니다. 기존 `/api/news/feed`는 백엔드 호환 경로이며 이 프런트의 기본 요청에는 사용하지 않습니다. 백엔드만 이전 이미지로 롤백하면 새 주소가 없어지므로, 필요하면 이전 프런트 이미지를 먼저 복원한 뒤 백엔드를 복원합니다.

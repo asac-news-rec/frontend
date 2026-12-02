@@ -27,7 +27,7 @@ function local(path,value){
  const response=value===undefined?http.get(__ENV.COLLECT_STATE_URL+path,params):http.post(__ENV.COLLECT_STATE_URL+path,JSON.stringify(value),params);
  ensure(response.status===200,'state_checkpoint_available');return json(response);
 }
-function params(name){return {headers:{Origin:base,'Content-Type':'application/json'},timeout:'10s',redirects:0,tags:{name}};}
+function params(name){return {headers:{Origin:base,'Content-Type':'application/json',...(__ENV.COLLECT_SIMULATOR_TOKEN?{'X-News-Simulator-Token':__ENV.COLLECT_SIMULATOR_TOKEN}:{})},timeout:'10s',redirects:0,tags:{name}};}
 function save(slot){
  const cookies=http.cookieJar().cookiesForURL(base);
  state.cookies={};
@@ -37,11 +37,13 @@ function save(slot){
 function session(slot){
  const response=http.post(base+'/api/behavior/session',JSON.stringify({reader_id:state.reader_id}),params('behavior/session'));
  ensure(response.status===200&&json(response)?.reader_id===state.reader_id,'collection_session_ready');save(slot);
+ if(__ENV.COLLECT_SIMULATOR_TOKEN)ensure(json(response)?.source==='simulator','simulator_session_required');
 }
 export function setup(){
  const meta=local('/meta');
  const response=http.get(base+'/api/behavior/status',params('behavior/status'));
  ensure(response.status===200&&json(response)?.enabled===true,'collection_enabled_preflight');
+ if(__ENV.COLLECT_SIMULATOR_TOKEN)ensure(json(response)?.source==='simulator','simulator_source_preflight');
  const categories=http.post(base+'/api/v1/category',null,params('category'));
  const list=json(categories)?.category_list;
  ensure(categories.status===200&&Array.isArray(list)&&input.groups.every(g=>interestCategories(g.reader).every(c=>list.includes(c))),'interest_categories_available');
@@ -55,6 +57,7 @@ function deliver(slot,context,item){
  for(let attempt=0;attempt<3;attempt++){
   const response=http.post(base+'/api/behavior/events',payload,params('behavior/events'));
   const body=json(response),status=ackState(response.status,body,event.event_id);
+  if(__ENV.COLLECT_SIMULATOR_TOKEN&&response.status===200)ensure(body?.source==='simulator','simulator_event_source_required');
   if(status==='accepted'||status==='duplicate'){
    (status==='accepted'?accepted:duplicates).add(1);
    audit({...context,kind:'event_ack',article_id:item.article_id,event_id:event.event_id,status});
