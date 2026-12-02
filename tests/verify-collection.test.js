@@ -2,10 +2,11 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
-import {mkdtempSync,writeFileSync,readFileSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,readFileSync,mkdirSync} from 'node:fs';
 import {resolve,join} from 'node:path';
 import {openCollectionState} from '../scripts/logging-load/collection-state.mjs';
 import {auditCounts,verifyCollection} from '../scripts/logging-load/verify-collection.mjs';
+mkdirSync(resolve('data'),{recursive:true});
 
 test('audit counts deduplicate event retries and retain unresolved IDs',()=>{
  const event={event_id:'one',event_type:'article_open'};

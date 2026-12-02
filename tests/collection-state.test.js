@@ -1,8 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,readFileSync} from 'node:fs';
+import {mkdtempSync,readFileSync,mkdirSync} from 'node:fs';
 import {resolve,join} from 'node:path';
 import {openCollectionState,replaceCheckpoint} from '../scripts/logging-load/collection-state.mjs';
+mkdirSync(resolve('data'),{recursive:true});
 
 test('checkpoint replacement retries transient locks but preserves permanent failures',()=>{
  let attempts=0;const waits=[];
