@@ -1,5 +1,5 @@
 import {CollectionError} from './collection-error.js';
-export interface LoggingConfig {url:string;token:string;audience?:string}
+export interface LoggingConfig {url:string;token:string;audience?:string;simulatorToken?:string}
 
 // Server-only client. Cloud Run IAM and application Bearer authentication use
 // separate headers; neither token is accepted from or returned to a browser.
@@ -33,7 +33,7 @@ export function createLoggingSender(config:LoggingConfig,{fetchImpl=fetch,now=Da
   }).finally(()=>{pending=undefined;});
   return pending;
  };
- return async(route:string,body:unknown,readerId?:string,signal=AbortSignal.timeout(8000))=>{
+ return async(route:string,body:unknown,readerId?:string,signal=AbortSignal.timeout(8000),source:'browser'|'simulator'='browser')=>{
   const idToken=audience?await identity():undefined;
   signal.throwIfAborted();
   const destination=new URL(route,target);
@@ -41,7 +41,7 @@ export function createLoggingSender(config:LoggingConfig,{fetchImpl=fetch,now=Da
   const response=await fetchImpl(destination,{method:'POST',redirect:'error',signal,
    headers:{'Content-Type':'application/json',Authorization:`Bearer ${config.token}`,
     ...(idToken?{'X-Serverless-Authorization':`Bearer ${idToken}`} : {}),
-    ...(readerId?{'x-news-reader':readerId,'x-collection-enabled':'true','x-news-source':'browser'}:{})},body:JSON.stringify(body)});
+    ...(readerId?{'x-news-reader':readerId,'x-collection-enabled':'true','x-news-source':source}:{})},body:JSON.stringify(body)});
   if(!response.ok){if(response.status===401||response.status===403)cached=undefined;throw new CollectionError('LOGGING_UNAVAILABLE');}
   return response.json();
  };
