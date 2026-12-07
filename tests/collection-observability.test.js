@@ -24,10 +24,11 @@ test('remote elapsed includes connection wait, separates routes and records tran
 
 // Execute the real delivery loop with k6 imports replaced by deterministic doubles.
 // No production HTTP requests, sleeps or credentials are used.
-function collector(responses){
+function collector(responses,overrides={}){
  const m=metrics(),audit=[],sent=[];
  const response=(status,body={},headers={})=>({status,headers,json:()=>body});
  const env={BASE_URL:'http://localhost:4173',COLLECT_STATE_URL:'http://127.0.0.1:4000',COLLECT_STATE_TOKEN:'fixture',VUS:'5',DURATION_SECONDS:'1',COLLECT_MIN_INTERVAL_SECONDS:'1',COLLECT_MAX_INTERVAL_SECONDS:'2'};
+ Object.assign(env,overrides);
  const http={request(method,url,body){sent.push({method,url,body});return responses.shift();},post(){return response(200,{revision:1});},get(){return response(200,{});},cookieJar(){return {cookiesForURL:()=>({})};}};
  const source=readFileSync(new URL('../scripts/logging-load/collect.k6.js',import.meta.url),'utf8')
   .replace(/^import .*;\r?\n/gm,'').replace('export default function','function iteration').replaceAll('export ','');
@@ -59,4 +60,21 @@ test('fatal ACK and excessive Retry-After do not count an unsent retry',()=>{
   const c=collector([r]);assert.throws(()=>c.api.deliver(0,{},{}),/event_ack_verified/);
   assert.equal(c.sum('event_delivery_attempts'),1);assert.equal(c.sum('event_delivery_retries'),0);
  }
+});
+
+test('source validation and session renewal failures count unconfirmed once',()=>{
+ for(const responses of [[accepted],[{status:403,headers:{},json:()=>({error:'SESSION_REQUIRED'})},{status:503,headers:{},json:()=>({})}]]){
+  const c=collector(responses,{COLLECT_SIMULATOR_TOKEN:'fixture'});
+  assert.throws(()=>c.api.deliver(0,{},{}),/simulator_event_source_required|collection_session_ready/);
+  assert.equal(c.sum('events_unconfirmed'),1);
+  assert.equal(c.state.pending.event.event_id,'fixture-event');
+  assert.equal(c.audit.filter(r=>r.kind==='event_unconfirmed').length,1);
+ }
+});
+test('checkpoint failure after valid ACK is not an unconfirmed event',()=>{
+ const c=collector([accepted]);
+ Object.defineProperty(c.state,'cookies',{set(){throw new Error('checkpoint failure');}});
+ assert.throws(()=>c.api.deliver(0,{},{}),/checkpoint failure/);
+ assert.equal(c.sum('events_unconfirmed'),0);
+ assert.equal(c.audit.filter(r=>r.kind==='event_ack').length,1);
 });

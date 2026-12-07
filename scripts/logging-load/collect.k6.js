@@ -58,6 +58,8 @@ function eventFor(kind,item){return {event_id:uuid(),event_type:kind,event_time:
 function deliver(slot,context,item){
  const event=state.pending.event,payload=JSON.stringify({events:[event]});
  audit({...context,kind:'event_intent',article_id:item.article_id,event});
+ let confirmed=false;
+ try{
  for(let attempt=0;attempt<3;attempt++){
   observer.eventAttempt(attempt);
   const response=remote('POST','/api/behavior/events',payload,'behavior/events');
@@ -65,6 +67,7 @@ function deliver(slot,context,item){
   audit({...context,kind:'event_delivery_attempt',event_id:event.event_id,attempt:attempt+1,http_status:response.status,ack_status:status});
   if(__ENV.COLLECT_SIMULATOR_TOKEN&&response.status===200)ensure(body?.source==='simulator','simulator_event_source_required');
   if(status==='accepted'||status==='duplicate'){
+   confirmed=true;
    (status==='accepted'?accepted:duplicates).add(1);
    audit({...context,kind:'event_ack',article_id:item.article_id,event_id:event.event_id,status});
    if(event.event_type==='article_open'){state.clicks++;state.seen[item.article_id]=(state.seen[item.article_id]||0)+1;}
@@ -79,7 +82,10 @@ function deliver(slot,context,item){
   if(Number.isFinite(backoff)&&backoff>30)break;
   if(attempt<2)sleep(Math.max(2**attempt,Number.isFinite(backoff)?backoff:0));
  }
- observer.eventUnconfirmed();audit({...context,kind:'event_unconfirmed',event_id:event.event_id});ensure(false,'event_ack_verified');
+ ensure(false,'event_ack_verified');
+ }finally{
+  if(!confirmed){observer.eventUnconfirmed();audit({...context,kind:'event_unconfirmed',event_id:event.event_id});}
+ }
 }
 function probe(context,group,phase){
  const response=remote('POST','/api/v1/news/feed','{"sort_by":"recommended"}','news/recommended');
