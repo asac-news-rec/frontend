@@ -2,7 +2,7 @@
 
 현재 정책과 인증은 [합성 수집 인증](simulator-auth.md)을 우선합니다. ML 제외 조건 반영 전 운영 수집은 보류합니다. 독립 Kubernetes Job 실행 예시를 준비했으며, 실행 방식·실제 리소스는 infra #99에서 확정합니다. 기존 Airflow PR #68은 보류 상태이고 이 실행에 필요하지 않습니다.
 
-[현재] Node 24.21.0 + k6 2.4.0 컨테이너와 영속 상태 재사용을 구현했습니다. 운영 서버 적용은 아직 하지 않았습니다.
+[현재] Node 24.21.0 + k6 2.4.0 컨테이너와 영속 상태 재사용을 구현했습니다. 2026-12-07 서버 소량 실행에서 시간 초과를 확인했습니다. 아래 대기 시간 수정은 코드에 반영했으며 게이트웨이 배포와 수집기 이미지 재빌드 후 다시 검증해야 합니다. 1시간·24시간 수집은 아직 시작하지 않았습니다.
 
 ```bash
 docker build -f scripts/logging-load/container/Dockerfile -t behavior-collector:<commit> .
@@ -24,7 +24,17 @@ ENTRYPOINT는 tini로 전체 프로세스 그룹에 종료 신호를 전달하�
 
 원래 로컬 모드는 기존 PID/hostname 잠금을 그대로 유지합니다. 이전할 때 PC 수집기를 먼저 중단하고 `writer.lock`을 복사하지 않습니다. 서버 상태 폴더에 legacy writer.lock이 발견되면 자동 삭제하지 않고 중단합니다. `collector.flock`은 실행 중이든 아니든 삭제하지 않습니다.
 
-종료 후 검증이 `needs_review`/`collection_failed`이거나 예외가 발생하면 프로세스는 실패로 끝납니다. `api_checks_complete_features_pending`도 ML 피처 반영·추천 품질을 보장하지 않습니다. raw/clean/Feast 확인은 별도입니다.
+서버 Job 예시는 `COLLECT_VERIFY_AFTER=0`입니다. 자동 추천 비교는 새로운 대조 독자를 생성하므로, 기존 독자만 사전 제외한 실행에서 켜지 않습니다. 종료 후 audit·summary·state-summary의 ACK, 실패, pending/inflight를 확인하고 event_id를 DB→GCS→raw/clean까지 별도로 대조합니다. 추천 비교를 실행하려면 대조 독자까지 사전 제외할 수 있는 절차를 먼저 마련해야 합니다.
+
+로컬에서 종료 후 검증을 명시적으로 켰을 때 결과가 `needs_review`/`collection_failed`이거나 예외가 발생하면 프로세스는 실패로 끝납니다. `api_checks_complete_features_pending`도 ML 피처 반영·추천 품질을 보장하지 않습니다. raw/clean/Feast 확인은 별도입니다.
+
+### 저장 응답 대기 시간
+
+- 게이트웨이는 유효한 전용 토큰과 서명 세션으로 인증한 simulator 요청에 대해 served ACK를 최대 8초 기다립니다. 일반 브라우저는 기존 1.5초를 유지합니다. 여러 청크가 있으면 하나의 마감 시간을 공유합니다.
+- 수집기의 외부 API 요청 제한은 30초이며, 로컬 체크포인트 요청은 10초입니다. 30초는 게이트웨이 시작·백엔드 요청·served ACK 대기를 포함합니다. 무제한 재시도는 추가하지 않습니다.
+- ACK가 없거나 불완전하면 여전히 `collection_enabled=false`이며 수집기는 중단합니다. 시간 초과 뒤 서버가 저장을 완료할 수 있으므로 실패 응답을 저장 0건으로 해석하지 않습니다.
+
+2026-12-07 첫 실행에서는 status 요청이 11.26초 뒤 200을 반환해 당시 수집기의 10초 제한을 넘었습니다. 재실행에서는 `SERVED_ACK_TIMEOUT`이 발생했고, 같은 구간의 `/internal/served` 요청 중 하나는 2.965초 뒤 200을 반환했습니다. 이는 기존 1.5초 ACK 제한을 넘지만 지연 원인 전체가 DB 때문임을 입증하지는 않습니다. 해당 실행의 독자 3명은 DB에서 served 60행·action 0건으로 확인했습니다. 기존 독자 100명의 상태는 유지됐고 pending/inflight는 0이었습니다. 재배포 후 소량 실행에서 실제 action의 `source=simulator`와 저장 경로를 확인한 뒤 장시간 실행으로 넘어갑니다.
 
 ## 운영 적용 순서
 

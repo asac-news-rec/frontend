@@ -27,7 +27,9 @@ function local(path,value){
  const response=value===undefined?http.get(__ENV.COLLECT_STATE_URL+path,params):http.post(__ENV.COLLECT_STATE_URL+path,JSON.stringify(value),params);
  ensure(response.status===200,'state_checkpoint_available');return json(response);
 }
-function params(name){return {headers:{Origin:base,'Content-Type':'application/json',...(__ENV.COLLECT_SIMULATOR_TOKEN?{'X-News-Simulator-Token':__ENV.COLLECT_SIMULATOR_TOKEN}:{})},timeout:'10s',redirects:0,tags:{name}};}
+// Covers gateway startup, backend response and the bounded served-ACK budget.
+// Local checkpoint requests keep their separate 10-second deadline.
+function params(name){return {headers:{Origin:base,'Content-Type':'application/json',...(__ENV.COLLECT_SIMULATOR_TOKEN?{'X-News-Simulator-Token':__ENV.COLLECT_SIMULATOR_TOKEN}:{})},timeout:'30s',redirects:0,tags:{name}};}
 function save(slot){
  const cookies=http.cookieJar().cookiesForURL(base);
  state.cookies={};

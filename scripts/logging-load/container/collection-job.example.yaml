@@ -54,7 +54,9 @@ spec:
             - {name: COLLECT_KEY_FILE, value: /var/run/collector-key/state.key}
             - {name: COLLECT_SIMULATOR_TOKEN_FILE, value: /var/run/collector-auth/token}
             - {name: COLLECT_REQUIRE_EXISTING, value: '1'}
-            - {name: COLLECT_VERIFY_AFTER, value: '1'}
+            # Automatic recommendation comparison creates new control readers.
+            # Validate saved reports separately; register every reader before use.
+            - {name: COLLECT_VERIFY_AFTER, value: '0'}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

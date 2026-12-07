@@ -62,7 +62,9 @@ export function createBehaviorBridge(origin:string,backendUrl:string|undefined,c
    }));
    // These are offered records, not proof of visibility. Earlier committed chunks
    // remain valid raw data on partial failure; only a complete ACK enables actions.
-   const deadline=AbortSignal.timeout(1500);
+   // Authenticated collectors can wait through logging-service startup. Keep the
+   // browser latency budget, and share one deadline across all offered chunks.
+   const deadline=AbortSignal.timeout(source==='simulator'?8000:1500);
    for(let start=0;start<records.length;start+=100){
     const part=records.slice(start,start+100),ack=await send!('/internal/served',{records:part},undefined,deadline);
     if(!Array.isArray(ack.results)||ack.results.length!==part.length||ack.results.some((r:{status:string;impression_id:string},i:number)=>!['accepted','duplicate'].includes(r.status)||r.impression_id!==part[i].impression_id))throw new CollectionError('SERVED_NOT_COMMITTED');

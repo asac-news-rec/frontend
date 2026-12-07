@@ -8,8 +8,9 @@ import {createDevServer} from '../.local/server/dev-http.js';
 
 test('same-origin bridge binds signed reader and replaces forged source headers',async t=>{
  const token=randomUUID(),simulatorToken='fixture-simulator-token-1234567890',reader='019a0000-0000-7000-8000-000000000001',seen=[];
+ let servedDelay=0,invalidAck=false;
  const listen=async server=>{server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));return `http://127.0.0.1:${server.address().port}`;};
- const logging=await listen(createServer(async(req,res)=>{const chunks=[];for await(const b of req)chunks.push(b);const body=JSON.parse(Buffer.concat(chunks).toString());seen.push({headers:req.headers,body});res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({results:(body.records??body.events).map(r=>({...(r.event_id?{event_id:r.event_id}:{impression_id:r.impression_id}),status:'accepted'}))}));}));
+ const logging=await listen(createServer(async(req,res)=>{const chunks=[];for await(const b of req)chunks.push(b);const body=JSON.parse(Buffer.concat(chunks).toString());seen.push({headers:req.headers,body});if(body.records&&servedDelay)await new Promise(resolve=>setTimeout(resolve,servedDelay));res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({results:invalidAck?[]:(body.records??body.events).map(r=>({...(r.event_id?{event_id:r.event_id}:{impression_id:r.impression_id}),status:'accepted'}))}));}));
  const asOf='2026-01-01T00:00:00.123456Z';
  const backend=await listen(createServer((req,res)=>{
   if(req.url==='/api/v1/user/anonymous')res.setHeader('Set-Cookie','news_reader=backend-proof; Path=/; HttpOnly');
@@ -57,6 +58,14 @@ test('same-origin bridge binds signed reader and replaces forged source headers'
  assert.equal((await (await post('/api/v1/news/feed',{},simCookie,auth)).json()).collection_enabled,true);
  assert.equal(seen.at(-1).body.records[0].model_version,'ctr-v3');
  assert.equal((await (await post('/api/v1/news/feed',{},simCookie)).json()).collection_enabled,false);
+ // A slow but valid served ACK can succeed for an authenticated collector.
+ // Browsers retain their short budget, including forged source headers.
+ servedDelay=2100;
+ assert.equal((await (await post('/api/v1/news/feed',{},cookie,{'X-News-Source':'simulator'})).json()).collection_enabled,false);
+ assert.equal((await (await post('/api/v1/news/feed',{},simCookie,auth)).json()).collection_enabled,true);
+ invalidAck=true;
+ assert.equal((await (await post('/api/v1/news/feed',{},simCookie,auth)).json()).collection_enabled,false);
+ servedDelay=0;invalidAck=false;
  // A fresh bridge instance accepts the same signed cookie, without in-memory state.
  const {createBehaviorBridge}=await import('../.local/server/behavior-bridge.js');
  const bridge=createBehaviorBridge(origin,backend,{url:logging,token});
