@@ -8,13 +8,44 @@ export const DATASET = 'nvidia/Nemotron-Personas-Korea';
 const DATASET_URL = `https://huggingface.co/datasets/${DATASET}`;
 // Local demonstration categories, not the backend category contract.
 const TOPICS = {
- 'IT·과학': ['인공지능','AI','소프트웨어','프로그래밍','데이터','과학','기술','천문','반도체','개발자'],
- '스포츠': ['스포츠','축구','야구','농구','자전거','달리기','러닝','운동','수영','등산'],
- '문화': ['문화','예술','사진','전시','독서','책','영화','음악','그림','공연'],
- '사회': ['사회','정책','공공','봉사','공동체','교육','환경','복지'],
- '생활': ['요리','음식','건강','여행','정원','육아','식사','생활','가족'],
+ 'IT·과학': ['인공지능','AI','ICT','IT','소프트웨어','프로그래밍','데이터 분석','매출 데이터','과학','천문','반도체','개발자','자동화','로봇'],
+ '스포츠': ['스포츠','축구','야구','농구','자전거','달리기','러닝','운동','수영','등산','배드민턴','골프','라운딩','헬스','테니스','탁구','요가'],
+ '문화': ['예술','사진','전시','독서','책 읽기','영화','음악','그림','공연','미술관','미술','문학','시집','트로트','연극','드라마','넷플릭스','콘솔 게임','보드게임'],
+ '사회': ['정책','공공행정','봉사','공동체','교육','환경 보호','복지','시사','법규'],
+ '생활': ['요리','음식','건강','여행','정원','육아','식사','맛집','미식','식도락','빵집','디저트','먹방','외식','메이크업','뷰티','식단','살림','집수리','산책','사우나'],
 };
 const TEXT_FIELDS = ['persona','professional_persona','hobbies_and_interests','skills_and_expertise'];
+// Hobbies are stronger evidence than job descriptions; skills alone are not preferences.
+const INTEREST_FIELDS = {hobbies_and_interests:3,persona:2,professional_persona:1};
+export function inferInterests(row) {
+ return Object.entries(TOPICS).map(([category,words])=>{
+  const matches=[];
+  for(const [field,weight] of Object.entries(INTEREST_FIELDS)) {
+   const text=row[field]??'';
+   for(const sentence of text.split(/[.!?\n]+/).map(s=>s.trim()).filter(Boolean)) {
+    for(const keyword of words) {
+     const pattern=/^[A-Z]+$/.test(keyword)?new RegExp(`(?<![A-Za-z])${keyword}(?![A-Za-z])`,'i'):new RegExp(keyword);
+     const match=pattern.exec(sentence);
+     if(!match)continue;
+     // Conservative local exclusion only, not general Korean sentiment understanding.
+     const tail=sentence.slice(match.index+keyword.length);
+     if(/^[^,;]{0,24}?(?:관심(?:이|은|도)?\s*없|좋아하지\s*않|즐기지\s*않|싫어|기피)/.test(tail))continue;
+     matches.push({keyword,field,excerpt:sentence,weight});
+    }
+   }
+  }
+  const evidence=[...new Set(matches.map(m=>m.keyword))];
+  const score=evidence.reduce((sum,word)=>sum+Math.max(...matches.filter(m=>m.keyword===word).map(m=>m.weight)),0);
+  return {category,evidence,matches,score};
+ }).filter(item=>item.evidence.length).sort((a,b)=>b.score-a.score).slice(0,3);
+}
+
+export function reclassifyPersona(persona) {
+ if(persona?.is_synthetic!==true || typeof persona.origin_persona_id!=='string' || persona.reader_id!==`synthetic-nemotron-${hash(persona.origin_persona_id).slice(0,24)}` || typeof persona.persona!=='string')throw new Error('INVALID_GENERATED_PERSONA');
+ const fields=persona.source_fields??Object.fromEntries([...persona.persona.matchAll(/(?:^|\n)(persona|professional_persona|hobbies_and_interests|skills_and_expertise): ([\s\S]*?)(?=\n(?:persona|professional_persona|hobbies_and_interests|skills_and_expertise): |$)/g)].map(m=>[m[1],m[2]]));
+ if(typeof fields.persona!=='string'||!fields.persona.trim()||TEXT_FIELDS.some(f=>fields[f]!==undefined&&typeof fields[f]!=='string'))throw new Error('INVALID_SOURCE_FIELDS');
+ return {...persona,source_fields:fields,interests:inferInterests(fields),provenance:{...persona.provenance,transform_version:2}};
+}
 const hash = value => createHash('sha256').update(value).digest('hex');
 export function unitRandom(seed, key) { return parseInt(hash(`${seed}\0${key}`).slice(0,13),16) / 0x10000000000000; }
 
@@ -32,14 +63,14 @@ export function convertPersonas(rows, {count=20, seed='42', source={}}={}) {
  if (unique.size<count) throw new Error(`INSUFFICIENT_PERSONAS: requested ${count}, unique ${unique.size}`);
  const selected=[...unique.entries()].sort(([a],[b])=>hash(`${seed}\0${a}`).localeCompare(hash(`${seed}\0${b}`))).slice(0,count);
  const personas=selected.map(([uuid,row])=>{
-  const text=TEXT_FIELDS.map(field=>row[field]??'').join('\n');
-  const interests=Object.entries(TOPICS).map(([category,words])=>({category,evidence:words.filter(word=>word==='AI'?/\bAI\b/i.test(text):text.includes(word))})).filter(item=>item.evidence.length).sort((a,b)=>b.evidence.length-a.evidence.length).slice(0,3);
+  const interests=inferInterests(row);
   return {
    reader_id:`synthetic-nemotron-${hash(uuid).slice(0,24)}`,
    persona:TEXT_FIELDS.filter(field=>row[field]?.trim()).map(field=>`${field}: ${row[field].trim()}`).join('\n'),
+   source_fields:Object.fromEntries(TEXT_FIELDS.filter(field=>typeof row[field]==='string').map(field=>[field,row[field]])),
    is_synthetic:true,
    origin_persona_id:uuid,
-   provenance:{dataset:DATASET,url:DATASET_URL,license:'CC-BY-4.0',...source,row_sha256:hash(JSON.stringify(row)),transform_version:1},
+   provenance:{dataset:DATASET,url:DATASET_URL,license:'CC-BY-4.0',...source,row_sha256:hash(JSON.stringify(row)),transform_version:2},
    profile:{age:row.age??null,occupation:row.occupation??null,province:row.province??null},
    interests,
    behavior:{policy:'keyword-category-v1',assumption:true,preferred_click_probability:0.7,other_click_probability:0.05},
@@ -78,10 +109,11 @@ export async function fetchRows({limit=200,offset=0,fetchImpl=fetch}={}) {
 }
 
 async function main() {
- const {values}=parseArgs({options:{input:{type:'string'},output:{type:'string'},count:{type:'string',default:'20'},seed:{type:'string',default:'42'},'pool-size':{type:'string',default:'200'},offset:{type:'string',default:'0'},help:{type:'boolean'}}});
- if (values.help) { console.log('node scripts/nemotron-personas.mjs [--input local.json|local.jsonl] --output data/personas.json [--count 20 --seed 42 --pool-size 200 --offset 0]'); return; }
+ const {values}=parseArgs({options:{input:{type:'string'},output:{type:'string'},count:{type:'string',default:'20'},seed:{type:'string',default:'42'},'pool-size':{type:'string',default:'200'},offset:{type:'string',default:'0'},reclassify:{type:'boolean'},help:{type:'boolean'}}});
+ if (values.help) { console.log('node scripts/nemotron-personas.mjs [--input local.json|local.jsonl] --output data/personas.json [--count 20 --seed 42 --pool-size 200 --offset 0] [--reclassify --input generated.json]'); return; }
  const count=Number(values.count),limit=Number(values['pool-size']),offset=Number(values.offset);
  if (!values.output) throw new Error('OUTPUT_REQUIRED');
+ if(values.reclassify&&!values.input)throw new Error('RECLASSIFY_INPUT_REQUIRED');
  if (!Number.isSafeInteger(count)||count<1||count>10000) throw new Error('INVALID_COUNT');
  let rows;
  if (values.input) {
@@ -92,7 +124,8 @@ async function main() {
   rows=await fetchRows({limit,offset});
  }
  const source={input_kind:values.input?'local-export':'huggingface-rows',input_sha256:hash(JSON.stringify(rows)),...(!values.input?{offset,pool_size:limit}:{})};
- const {personas,summary}=convertPersonas(rows,{count,seed:values.seed,source});
+ if(values.reclassify&&(!Array.isArray(rows)||!rows.length))throw new Error('INVALID_GENERATED_PERSONAS');
+ const {personas,summary}=values.reclassify?{personas:rows.map(reclassifyPersona),summary:{reclassified:rows.length}}:convertPersonas(rows,{count,seed:values.seed,source});
  const output=resolve(values.output);
  mkdirSync(dirname(output),{recursive:true});
  writeFileSync(output,JSON.stringify(personas,null,2)+'\n',{flag:'wx'});

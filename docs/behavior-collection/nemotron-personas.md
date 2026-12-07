@@ -22,9 +22,12 @@ npm run personas:import -- --count 100 --pool-size 1000 --offset 0 --seed 42 --o
 
 # 다운로드해 둔 원본 JSON 배열 또는 행 단위 JSONL 사용
 npm run personas:import -- --input data/nemotron-source.jsonl --count 20 --output data/nemotron-from-file.json
+
+# 기존 생성 파일의 독자 ID·순서·원본 설명을 유지하고 관심사만 재분류
+npm run personas:import -- --reclassify --input data/nemotron-personas-20.json --output data/nemotron-personas-20-v2.json
 ```
 
-`--pool-size`는 1~10000, `--count`는 1~10000, `--offset`은 0 이상의 정수입니다. 로컬 입력에서는 pool-size/offset을 사용하지 않습니다. 원본에는 문자열 `uuid`, `persona`가 필요하며 `professional_persona`, `hobbies_and_interests`, `skills_and_expertise`는 선택 문자열입니다. Parquet와 Hugging Face API 응답 래퍼는 직접 입력하지 않습니다. JSON/JSONL로 내보낸 **원본 행**을 넣으세요. HTTP 오류·잘린 필드·잘못된 행은 실패로 처리하며 다른 샘플로 몰래 대체하지 않습니다.
+`--pool-size`는 1~10000, `--count`는 1~10000, `--offset`은 0 이상의 정수입니다. 로컬 입력에서는 pool-size/offset을 사용하지 않습니다. 원본에는 문자열 `uuid`, `persona`가 필요하며 `professional_persona`, `hobbies_and_interests`, `skills_and_expertise`는 선택 문자열입니다. Parquet와 Hugging Face API 응답 래퍼는 직접 입력하지 않습니다. JSON/JSONL로 내보낸 **원본 행**을 넣으세요. HTTP 오류·잘린 필드·잘못된 행은 실패로 처리하며 다른 샘플로 몰래 대체하지 않습니다. `--reclassify`에서는 원본 행 대신 기존 생성 파일을 받으며 count/seed로 다시 뽑지 않고 모든 독자를 원래 순서대로 보존합니다. 기존 출처 해시와 행동 확률은 유지하고 변환 버전만 2로 갱신합니다. 외부 요청은 없습니다.
 
 같은 원본과 seed는 같은 선택을 만듭니다. 원격 데이터는 갱신될 수 있으므로 엄격한 재현에는 로컬 원본 스냅샷을 사용하세요. 입력 해시는 내용을 식별하지만 원격 버전을 고정하지 않습니다. 중복 UUID는 첫 행만 사용하고 집계에 표시합니다. 선택한 원본 UUID를 SHA-256으로 변환한 `synthetic-nemotron-...` 독자 ID는 seed를 바꿔도 동일 인물에 대해 유지됩니다. 원본 UUID는 `origin_persona_id`로 추적합니다. 이 ID는 로컬 실험 식별자이며 서버가 발급한 인증 독자 ID가 아닙니다.
 
@@ -33,7 +36,8 @@ npm run personas:import -- --input data/nemotron-source.jsonl --count 20 --outpu
 - `persona`: 원본 인물 설명·직업 설명·취미·기술 설명을 합친 문자열. 기존 모델 선택·브라우저 에이전트의 `--personas` 입력과 호환됩니다.
 - `is_synthetic: true`, `provenance`, `origin_persona_id`: 합성 출처와 원본 추적 정보.
 - `profile`: 원본 나이·직업·지역. 연령/성별/지역을 클릭 확률 산정에 사용하지 않습니다.
-- `interests`: 인물 설명에서 발견한 키워드 수가 많은 시연 카테고리 최대 3개와 해당 키워드. 부정문·문맥을 이해하는 모델이 아니므로 수동 검토가 필요합니다. 근거가 없으면 빈 배열을 유지합니다.
+- `source_fields`: 원본 설명을 필드별로 보존하여 재분류 시 사용합니다. 이전 버전 파일은 `persona` 문자열의 필드 구분을 복원합니다.
+- `interests`: 구체적인 키워드로 시연 카테고리를 최대 3개 추정합니다. 취미 필드는 가중치 3, 인물 소개 2, 직업 설명 1이며 기술 보유 목록(`skills_and_expertise`)은 관심사의 근거로 사용하지 않습니다. 같은 키워드는 가장 높은 가중치 한 번만 더합니다. `score`는 규칙 점수이고 신뢰 확률이 아닙니다. `evidence`는 키워드, `matches`는 근거 필드·문장·가중치를 담습니다. ‘기술’, ‘책’, ‘사회’처럼 오분류가 많던 단독 키워드를 제거하고 배드민턴·골프·트로트·문학 등을 추가했습니다. 일부 명시적 부정 표현은 제외하지만 일반적인 문맥/부정 이해는 지원하지 않아 수동 검토가 필요합니다. 근거가 없으면 빈 배열을 유지합니다.
 - `behavior`: `assumption:true`. 선호 카테고리 후보가 있으면 0.7, 없으면 0.05의 가정 확률로 한 기사를 선택합니다. 그 외에는 클릭하지 않습니다. 선택 가능한 기사 안에서는 균등 선택합니다. 이 수치는 관측 데이터에서 추정한 값이 아닙니다.
 
 변환 명령은 입력 수·중복 수·선택 수·관심사 없는 독자 수·카테고리별 독자 수만 출력합니다. 인물 설명 전체는 콘솔에 출력하지 않습니다. 카테고리별 수는 중복 집계입니다.
