@@ -1,0 +1,62 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+import {createCollectionObserver} from '../scripts/logging-load/collection-observability.mjs';
+import {ackState} from '../scripts/logging-load/model.mjs';
+
+function metrics(){
+ const values={};
+ class Metric{constructor(name){this.name=name;values[name]=[];}add(value){values[this.name].push(value);}}
+ return {values,Counter:Metric,Trend:Metric,Rate:Metric};
+}
+test('remote elapsed includes connection wait, separates routes and records transport errors',()=>{
+ const m=metrics();let now=0;const o=createCollectionObserver(m,()=>now);o.initialize();
+ o.request('news/feed',()=>{now+=250;return {status:200,timings:{duration:20}};});
+ o.request('news/like',()=>{now+=30;return {status:503};});
+ assert.throws(()=>o.request('behavior/status',()=>{now+=10;throw new Error('transport');}));
+ assert.deepEqual(m.values.remote_elapsed_ms,[250,30,10]);
+ assert.deepEqual(m.values.remote_news_feed_elapsed_ms,[250]);
+ assert.deepEqual(m.values.remote_http_failed,[false,true,true]);
+ assert.throws(()=>o.request('news/like/private-id',()=>{}),/UNKNOWN_COLLECTION_ROUTE/);
+ assert.equal(Object.keys(m.values).some(k=>k.includes('private-id')),false);
+});
+
+// Execute the real delivery loop with k6 imports replaced by deterministic doubles.
+// No production HTTP requests, sleeps or credentials are used.
+function collector(responses){
+ const m=metrics(),audit=[],sent=[];
+ const response=(status,body={},headers={})=>({status,headers,json:()=>body});
+ const env={BASE_URL:'http://localhost:4173',COLLECT_STATE_URL:'http://127.0.0.1:4000',COLLECT_STATE_TOKEN:'fixture',VUS:'5',DURATION_SECONDS:'1',COLLECT_MIN_INTERVAL_SECONDS:'1',COLLECT_MAX_INTERVAL_SECONDS:'2'};
+ const http={request(method,url,body){sent.push({method,url,body});return responses.shift();},post(){return response(200,{revision:1});},get(){return response(200,{});},cookieJar(){return {cookiesForURL:()=>({})};}};
+ const source=readFileSync(new URL('../scripts/logging-load/collect.k6.js',import.meta.url),'utf8')
+  .replace(/^import .*;\r?\n/gm,'').replace('export default function','function iteration').replaceAll('export ','');
+ const ctx={...m,http,__ENV:env,open:()=> '{}',dataset:()=>({groups:[]}),origin:v=>v,createCollectionObserver,ackState,
+  check:()=>true,sleep:()=>{},execution:{test:{abort(name){throw new Error(name);}}},console:{log:s=>audit.push(JSON.parse(s))}};
+ const api=runInNewContext(source+'\n;({deliver,local,observer,setState(value){state=value;}})',ctx);
+ const state={reader_id:'fixture-reader',pending:{kind:'event',event:{event_id:'fixture-event',event_type:'exposure'}},cursor:0,exposures:0};
+ api.setState(state);api.observer.initialize();
+ return {api,state,audit,sent,m,sum:name=>m.values[name].reduce((a,b)=>a+Number(b),0)};
+}
+const accepted={status:200,headers:{},json:()=>({results:[{event_id:'fixture-event',status:'accepted'}]})};
+const retry={status:503,headers:{},json:()=>({})};
+test('delivery retry counts actual additional sends and preserves event ID; local checkpoints excluded',()=>{
+ const c=collector([retry,accepted]);
+ c.api.local('/meta');c.api.deliver(0,{},{});
+ assert.equal(c.sum('event_delivery_attempts'),2);assert.equal(c.sum('event_delivery_retries'),1);
+ assert.equal(c.sum('remote_requests'),2);assert.equal(c.sum('events_unconfirmed'),0);
+ assert.equal(c.sent[0].body,c.sent[1].body);assert.equal(c.state.pending,null);
+ assert.deepEqual(c.audit.filter(r=>r.kind==='event_delivery_attempt').map(r=>r.attempt),[1,2]);
+});
+test('three failed attempts retain pending event and count one unconfirmed event',()=>{
+ const c=collector([retry,retry,retry]);
+ assert.throws(()=>c.api.deliver(0,{},{}),/event_ack_verified/);
+ assert.equal(c.sum('event_delivery_attempts'),3);assert.equal(c.sum('event_delivery_retries'),2);
+ assert.equal(c.sum('events_unconfirmed'),1);assert.equal(c.state.pending.event.event_id,'fixture-event');
+});
+test('fatal ACK and excessive Retry-After do not count an unsent retry',()=>{
+ for(const r of [{status:400,headers:{},json:()=>({})},{...retry,headers:{'Retry-After':'31'}}]){
+  const c=collector([r]);assert.throws(()=>c.api.deliver(0,{},{}),/event_ack_verified/);
+  assert.equal(c.sum('event_delivery_attempts'),1);assert.equal(c.sum('event_delivery_retries'),0);
+ }
+});
