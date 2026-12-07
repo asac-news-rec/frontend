@@ -1,0 +1,55 @@
+# Nemotron 페르소나 확장
+
+## [현재] 목적과 범위
+
+NVIDIA의 [Nemotron-Personas-Korea](https://huggingface.co/datasets/nvidia/Nemotron-Personas-Korea)를 기존 `reader_id`, `persona` 배열로 변환합니다. 기본 200건의 제한된 원본 풀에서 seed로 20명을 선택합니다. 전체 인구를 대표하는 층화 표본이 아니며, 독자 수와 서버 동시 접속 수는 별개입니다. GPU·LLM 키 없이 변환할 수 있습니다.
+
+원본은 NVIDIA의 합성 데이터이며 CC BY 4.0입니다. 생성 파일의 `provenance`에 저작자 데이터셋 이름·원본 URL·라이선스·입력 및 행 SHA-256·변환 버전을 보존합니다. 원본 데이터에 관심사 추정 및 시뮬레이션 가정을 추가한 파생 데이터입니다. 외부 공유 시 이 출처와 변경 사실을 유지하세요. 라이선스: https://creativecommons.org/licenses/by/4.0/ .
+
+## 실행
+
+저장소 루트에서 실행합니다. 생성 파일은 Git에서 제외되는 `data/`에 둡니다. 기존 파일은 덮어쓰지 않으므로 다시 실행할 때 출력 이름을 바꾸세요.
+
+```powershell
+# 공개 Hugging Face rows API: 최대 100건씩, 기본 풀 200건
+npm run personas:import -- --count 20 --seed 42 --output data/nemotron-personas.json
+
+# 로컬 검증: 빌드 후 가상 기사 8건을 사용, LLM 및 서버 호출 없음
+npm run agent:local -- --personas data/nemotron-personas.json --seed 42 --output data/nemotron-local.json
+
+# 더 큰 표본: 입력 풀 안의 고유 UUID 수 이상은 요청할 수 없음
+npm run personas:import -- --count 100 --pool-size 1000 --offset 0 --seed 42 --output data/nemotron-100.json
+
+# 다운로드해 둔 원본 JSON 배열 또는 행 단위 JSONL 사용
+npm run personas:import -- --input data/nemotron-source.jsonl --count 20 --output data/nemotron-from-file.json
+```
+
+`--pool-size`는 1~10000, `--count`는 1~10000, `--offset`은 0 이상의 정수입니다. 로컬 입력에서는 pool-size/offset을 사용하지 않습니다. 원본에는 문자열 `uuid`, `persona`가 필요하며 `professional_persona`, `hobbies_and_interests`, `skills_and_expertise`는 선택 문자열입니다. Parquet와 Hugging Face API 응답 래퍼는 직접 입력하지 않습니다. JSON/JSONL로 내보낸 **원본 행**을 넣으세요. HTTP 오류·잘린 필드·잘못된 행은 실패로 처리하며 다른 샘플로 몰래 대체하지 않습니다.
+
+같은 원본과 seed는 같은 선택을 만듭니다. 원격 데이터는 갱신될 수 있으므로 엄격한 재현에는 로컬 원본 스냅샷을 사용하세요. 입력 해시는 내용을 식별하지만 원격 버전을 고정하지 않습니다. 중복 UUID는 첫 행만 사용하고 집계에 표시합니다. 선택한 원본 UUID를 SHA-256으로 변환한 `synthetic-nemotron-...` 독자 ID는 seed를 바꿔도 동일 인물에 대해 유지됩니다. 원본 UUID는 `origin_persona_id`로 추적합니다. 이 ID는 로컬 실험 식별자이며 서버가 발급한 인증 독자 ID가 아닙니다.
+
+## 변환 결과와 행동 가정
+
+- `persona`: 원본 인물 설명·직업 설명·취미·기술 설명을 합친 문자열. 기존 모델 선택·브라우저 에이전트의 `--personas` 입력과 호환됩니다.
+- `is_synthetic: true`, `provenance`, `origin_persona_id`: 합성 출처와 원본 추적 정보.
+- `profile`: 원본 나이·직업·지역. 연령/성별/지역을 클릭 확률 산정에 사용하지 않습니다.
+- `interests`: 인물 설명에서 발견한 키워드 수가 많은 시연 카테고리 최대 3개와 해당 키워드. 부정문·문맥을 이해하는 모델이 아니므로 수동 검토가 필요합니다. 근거가 없으면 빈 배열을 유지합니다.
+- `behavior`: `assumption:true`. 선호 카테고리 후보가 있으면 0.7, 없으면 0.05의 가정 확률로 한 기사를 선택합니다. 그 외에는 클릭하지 않습니다. 선택 가능한 기사 안에서는 균등 선택합니다. 이 수치는 관측 데이터에서 추정한 값이 아닙니다.
+
+변환 명령은 입력 수·중복 수·선택 수·관심사 없는 독자 수·카테고리별 독자 수만 출력합니다. 인물 설명 전체는 콘솔에 출력하지 않습니다. 카테고리별 수는 중복 집계입니다.
+
+## 로컬 결과 확인
+
+결과의 `mode: rule-selection-only`, `is_synthetic:true`, `source:simulator`, `model:null`, `seed`, `browser_used:false`, `logging_server_used:false`를 확인하세요. 독자별 원본 출처·관심사·행동 가정·후보·선택·제공 기록·합성 이벤트를 남깁니다. 클릭은 제공 기록의 `impression_id`를 참조하는 `article_open` 한 건이고, 클릭하지 않으면 이벤트는 빈 배열입니다. 기존 이벤트 계약에 새 필드를 추가하지 않습니다. 합성 출처는 보고서에 있으며, 이벤트 배열만 떼어 실제 로그나 학습 데이터에 합치면 안 됩니다.
+
+같은 seed/독자/후보 순서에서는 선택이 같지만, 실행 ID·이벤트 UUID·발생 시각은 매번 새로 생성됩니다. 이 모드는 독자별 1회 선택이며 상시 방문·재시도·체류 시뮬레이션을 구현하지 않습니다. 제공 기록은 실제 화면 노출의 증거가 아닙니다.
+
+자체 기사 JSON 배열을 쓰려면 `--articles data/articles.json`을 추가합니다. 각 기사에 `article_id`(문자열), `position`(1 이상의 정수), `title`(문자열), `category`(문자열)가 필요합니다. 빌드 없이 실행하려면 `node scripts/run-synthetic-experiment.mjs --selection rules --personas data/nemotron-personas.json --articles data/articles.json`을 사용하세요. 추천 모델 점수는 선택에 사용하지 않습니다.
+
+실제 LLM으로 비교하려면 기존 `.env`에 키를 설정하고 `npm run agent:json -- --personas data/nemotron-personas.json`을 실행합니다. 이때 인물 설명과 기사 제목이 OpenRouter로 전송되고 비용이 발생합니다. 로컬 규칙 모드의 키워드 관심사와 행동 확률은 LLM 모드에 적용되지 않으며, LLM은 원본 설명으로 선택합니다.
+
+## 검증과 다음 단계
+
+`node --test tests/nemotron-personas.test.js tests/synthetic-experiment.test.js`는 결정적 선택·중복·잘못된 입력·다운로드 페이지 처리·클릭 없음·클릭 연결·CLI 오프라인 실행·덮어쓰기 차단을 검증합니다. 테스트 입력은 직접 작성한 가상 fixture이며 NVIDIA 원본으로 사칭하지 않습니다.
+
+[계획] 서버 상시 수집을 연결할 때 인증된 독자 ID 매핑, 재시도/중복 처리, 합성 학습 데이터 분리를 기존 수집기와 별도로 검증합니다. 이번 카테고리는 프런트 시연 데이터 기준이므로 백엔드 카테고리와 연결할 때 매핑이 필요합니다. 합성 클릭률로 실제 추천 품질 향상을 주장하지 않습니다.

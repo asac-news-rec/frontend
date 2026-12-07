@@ -25,6 +25,8 @@ PR에서 문서와 로깅 Python 테스트만 바뀌면
 
 합성 로그 실습의 페르소나 5명과 입력 생성 명령은 [합성 로그 에이전트](docs/behavior-collection/synthetic-logging-agent.md)를 참조하세요. 현재 관심사 이름은 프런트엔드 시연 데이터 기준이며 백엔드 DB 카테고리는 확인되지 않았습니다.
 
+[현재] `npm run personas:import -- --count 20 --output data/nemotron-personas.json`으로 Nemotron 한국인 페르소나 표본을 변환하고, `npm run agent:local -- --personas data/nemotron-personas.json`으로 API 키·서버 없이 합성 행동을 검증할 수 있습니다. 출처, 입력 형식, 실행 옵션과 해석 한계는 [Nemotron 확장](docs/behavior-collection/nemotron-personas.md)을 참조하세요.
+
 로컬 브라우저 클릭 초기 버전은 같은 문서의 **브라우저 클릭 초기 버전** 절을 따릅니다. 가상 독자 전용 세션에서 화면의 기사를 선택·클릭하고 `article_open`을 실제 로깅 서버로 보냅니다. 일반 화면과 운영 정적 배포의 행동 수집 연결은 아직 없습니다.
 
 같은 소스로 로컬 개발과 GCP Nginx 정적 배포를 지원합니다. 환경별 브랜치는 만들지 않습니다.
