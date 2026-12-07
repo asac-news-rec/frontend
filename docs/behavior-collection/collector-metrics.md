@@ -8,7 +8,7 @@
 | `event_delivery_retries` | 같은 delivery 루프에서 실제 시작한 두 번째·세 번째 전송 횟수 |
 | `events_unconfirmed` | ACK와 simulator 출처 검증을 완료하지 못한 이벤트 수. 세션 재발급 실패 포함 |
 | `remote_requests` | 외부 API 호출 횟수. 로컬 체크포인트 제외 |
-| `remote_http_failed` | 외부 호출 중 HTTP 상태가 200~399가 아닌 비율. 전송 예외도 실패 |
+| `remote_http_failed` | 외부 호출 중 HTTP 상태가 200~299가 아닌 비율. 전송 예외도 실패 |
 | `remote_elapsed_ms` | 외부 HTTP 호출 시작~반환/예외까지의 전체 시간(ms). 연결 수립·대기 포함 |
 | `remote_<route>_elapsed_ms` | 고정 API별 전체 시간 Trend. avg·p95·max 등은 k6 summary 값 |
 | `remote_<route>_http_failed` | 고정 API별 HTTP 실패 비율 |
@@ -22,3 +22,19 @@
 Cloud Shell의 임시 준비 유지 프로세스는 24시간 운영 보장이 아닙니다. 12/7 실행에서는 정상 종료 표시 없이 로그가 끊겼습니다. 최소 인스턴스·시작 준비 검사·실패 알림 정책은 인프라에서 결정합니다. 응답 제한 보완(#85)은 실제 처리 속도 개선과 구분합니다.
 
 ACK 검증 성공 후 체크포인트 저장이 실패한 경우에는 미확인 이벤트로 세지 않습니다. 체크포인트 오류와 pending 상태를 별도로 확인합니다.
+
+## 실패 및 재실행 해석
+
+리다이렉트를 따라가지 않으므로 3xx도 `remote_http_failed`에서 실패로 셉니다. HTTP 2xx는 여전히 논리적 ACK 성공을 뜻하지 않습니다.
+
+실제 k6의 `execution.test.abort()`는 JavaScript `finally`를 실행하지 않습니다. 따라서 `ensure`가 중단하기 전에 활성 delivery의 미확인 카운터/audit를 기록합니다. 일반 예외는 finally에서 기록하며, 중복 기록 방지와 ACK 확인 후 저장 실패 제외를 유지합니다. 다른 VU의 중단·강제 종료까지 기록을 보장하지는 않습니다.
+
+`event_unconfirmed.reason`은 고정 검사명(예: `simulator_event_source_required`, `collection_session_ready`, `event_ack_verified`) 또는 `delivery_exception`입니다. 서버 응답의 ACK는 `event_delivery_attempt.ack_status`에서 별도로 확인합니다. accepted 응답이어도 출처 검증에 실패하면 accepted/duplicate 성공 카운터는 증가하지 않으며 pending을 유지합니다. 원인을 고친 뒤 같은 event_id로 재실행하여 유효한 duplicate를 받으면 그 실행에서 duplicate로 집계합니다. 이미 저장된 이벤트의 출처가 수정됐다는 뜻은 아니므로 서버 저장값도 대조해야 합니다.
+
+실행별 attempts는 전송 횟수이고 accepted+duplicate는 검증을 마친 이벤트 횟수여서 일치할 필요가 없습니다. 실패 뒤 성공, ACK 손실, 출처 검증 실패 등은 attempts만 늘릴 수 있습니다. 실행 간 재생 여부는 동일 event_id의 이전/현재 audit와 pending 체크포인트를 대조합니다. 이전 audit가 없으면 duplicate 응답만으로 과거의 정확한 전송 횟수를 복원할 수 없습니다.
+
+## 로컬 검증 범위
+
+Node 회귀 테스트는 실제 delivery 로직에 HTTP·sleep·abort 대역을 주입합니다. 모듈 변환은 import/export 개수와 잔여 구문을 검사하여 지원하지 않는 구조 변경을 실패로 드러냅니다. 실제 네트워크, 대기 시간, 스케줄링, 강제 종료는 보장하지 않습니다.
+
+Docker에 `news-behavior-collector:local` 이미지가 준비된 환경에서 `node tests/integration/collector-abort.mjs`를 실행하면 실제 k6 abort 동작으로 출처 검증 실패·세션 재발급 실패·재시도 소진을 확인합니다. HTTP는 대역이고 컨테이너 네트워크도 차단합니다. 각 실행의 의도된 종료 코드 108과 미확인 카운터 1을 함께 검사합니다. 운영 수집 검증을 대신하지 않습니다.

@@ -19,9 +19,10 @@ export const options={noCookiesReset:true,maxRedirects:0,systemTags:['status','m
  scenarios:{collection:{executor:'constant-vus',vus:readers,duration:`${duration}s`,gracefulStop:'0s'}},thresholds:{checks:['rate==1']}};
 const completed=new Counter('completed_visits'),accepted=new Counter('events_accepted'),duplicates=new Counter('events_duplicate');
 const observer=createCollectionObserver({Counter,Trend,Rate});
-let state;
+// k6 abort interrupts the VU without running finally; flush active delivery first.
+let state,beforeAbort;
 function json(response){try{return response.json();}catch{return null;}}
-function ensure(ok,name){check(ok,{[name]:v=>Boolean(v)});if(!ok)execution.test.abort(name);}
+function ensure(ok,name){check(ok,{[name]:v=>Boolean(v)});if(!ok){beforeAbort?.(name);execution.test.abort(name);}}
 function audit(row){console.log(JSON.stringify(row));}
 function uuid(){const bytes=new Uint8Array(crypto.randomBytes(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const h=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;}
 function local(path,value){
@@ -58,7 +59,9 @@ function eventFor(kind,item){return {event_id:uuid(),event_type:kind,event_time:
 function deliver(slot,context,item){
  const event=state.pending.event,payload=JSON.stringify({events:[event]});
  audit({...context,kind:'event_intent',article_id:item.article_id,event});
- let confirmed=false;
+ let confirmed=false,reported=false;
+ const unconfirmed=reason=>{if(!confirmed&&!reported){reported=true;observer.eventUnconfirmed();audit({...context,kind:'event_unconfirmed',event_id:event.event_id,reason});}};
+ beforeAbort=unconfirmed;
  try{
  for(let attempt=0;attempt<3;attempt++){
   observer.eventAttempt(attempt);
@@ -84,7 +87,8 @@ function deliver(slot,context,item){
  }
  ensure(false,'event_ack_verified');
  }finally{
-  if(!confirmed){observer.eventUnconfirmed();audit({...context,kind:'event_unconfirmed',event_id:event.event_id});}
+  beforeAbort=undefined;
+  unconfirmed('delivery_exception');
  }
 }
 function probe(context,group,phase){

@@ -17,7 +17,7 @@ export function createCollectionObserver({Counter,Trend,Rate},now=()=>Date.now()
    const started=now();let response;
    try{response=send();return response;}
    finally{
-    const ms=Math.max(0,now()-started),failed=!(response?.status>=200&&response.status<400);
+    const ms=Math.max(0,now()-started),failed=!(response?.status>=200&&response.status<300);
     requests.add(1);elapsed.add(ms);failures.add(failed);
     metric.elapsed.add(ms);metric.failed.add(failed);
    }

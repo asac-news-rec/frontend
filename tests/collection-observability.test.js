@@ -1,8 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {createCollectionObserver} from '../scripts/logging-load/collection-observability.mjs';
+import {collectorSource} from './helpers/collector-source.mjs';
 import {ackState} from '../scripts/logging-load/model.mjs';
 
 function metrics(){
@@ -30,8 +30,7 @@ function collector(responses,overrides={}){
  const env={BASE_URL:'http://localhost:4173',COLLECT_STATE_URL:'http://127.0.0.1:4000',COLLECT_STATE_TOKEN:'fixture',VUS:'5',DURATION_SECONDS:'1',COLLECT_MIN_INTERVAL_SECONDS:'1',COLLECT_MAX_INTERVAL_SECONDS:'2'};
  Object.assign(env,overrides);
  const http={request(method,url,body){sent.push({method,url,body});return responses.shift();},post(){return response(200,{revision:1});},get(){return response(200,{});},cookieJar(){return {cookiesForURL:()=>({})};}};
- const source=readFileSync(new URL('../scripts/logging-load/collect.k6.js',import.meta.url),'utf8')
-  .replace(/^import .*;\r?\n/gm,'').replace('export default function','function iteration').replaceAll('export ','');
+ const source=collectorSource();
  const ctx={...m,http,__ENV:env,open:()=> '{}',dataset:()=>({groups:[]}),origin:v=>v,createCollectionObserver,ackState,
   check:()=>true,sleep:()=>{},execution:{test:{abort(name){throw new Error(name);}}},console:{log:s=>audit.push(JSON.parse(s))}};
  const api=runInNewContext(source+'\n;({deliver,local,observer,setState(value){state=value;}})',ctx);
@@ -77,4 +76,17 @@ test('checkpoint failure after valid ACK is not an unconfirmed event',()=>{
  assert.throws(()=>c.api.deliver(0,{},{}),/checkpoint failure/);
  assert.equal(c.sum('events_unconfirmed'),0);
  assert.equal(c.audit.filter(r=>r.kind==='event_ack').length,1);
+});
+
+test('redirects and transport status zero are failures; only 2xx are HTTP success',()=>{
+ const m=metrics(),o=createCollectionObserver(m);
+ for(const status of [0,199,200,204,299,300,302,399,400])o.request('news/feed',()=>({status}));
+ assert.deepEqual(m.values.remote_http_failed,[true,true,false,false,false,true,true,true,true]);
+});
+test('source failure audit has reason and remains separate from server ACK',()=>{
+ const c=collector([accepted],{COLLECT_SIMULATOR_TOKEN:'fixture'});
+ assert.throws(()=>c.api.deliver(0,{},{}),/simulator_event_source_required/);
+ assert.equal(c.audit.find(r=>r.kind==='event_unconfirmed').reason,'simulator_event_source_required');
+ assert.equal(c.audit.find(r=>r.kind==='event_delivery_attempt').ack_status,'accepted');
+ assert.equal(c.sum('events_accepted'),0);
 });
