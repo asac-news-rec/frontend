@@ -27,6 +27,8 @@ PR에서 문서와 로깅 Python 테스트만 바뀌면
 
 [현재] `npm run personas:import -- --count 20 --output data/nemotron-personas.json`으로 Nemotron 한국인 페르소나 표본을 변환하고, `npm run agent:local -- --personas data/nemotron-personas.json`으로 API 키·서버 없이 합성 행동을 검증할 수 있습니다. 출처, 입력 형식, 실행 옵션과 해석 한계는 [Nemotron 확장](docs/behavior-collection/nemotron-personas.md)을 참조하세요.
 
+[현재] `npm run agent:topics-demo`는 같은 기사 목록으로 골프·축구·AI·사진 독자 및 관련 기사가 없는 독자를 비교합니다. `npm run agent:topics -- --personas <변환 파일>`은 Nemotron 독자의 세부 주제와 기사 제목·요약을 비교하는 로컬 실행입니다. 두 모드 모두 LLM·서버 호출이 없습니다.
+
 로컬 브라우저 클릭 초기 버전은 같은 문서의 **브라우저 클릭 초기 버전** 절을 따릅니다. 가상 독자 전용 세션에서 화면의 기사를 선택·클릭하고 `article_open`을 실제 로깅 서버로 보냅니다. 일반 화면과 운영 정적 배포의 행동 수집 연결은 아직 없습니다.
 
 같은 소스로 로컬 개발과 GCP Nginx 정적 배포를 지원합니다. 환경별 브랜치는 만들지 않습니다.

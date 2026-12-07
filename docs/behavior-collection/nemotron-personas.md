@@ -56,8 +56,33 @@ npm run personas:import -- --reclassify --input data/nemotron-personas-20-v2.jso
 
 `node --test tests/persona-interest-quality.test.js`는 직접 작성한 회귀 예문 40개에 대해 카테고리 완전 일치 수, 잘못 붙인 분류(FP), 놓친 분류(FN), precision/recall을 출력합니다. 같은 카테고리 안에서도 골프가 남고 축구가 제외되는지, 동의어 중복 점수가 사라졌는지 검증합니다. 이 예문은 개발에 사용한 회귀 자료이며 독립 평가셋이나 실제 인구의 분류 정확도가 아닙니다. 새로운 표현·반어·다른 사람의 취향·복잡한 부정문은 여전히 수동 검토가 필요합니다.
 
-[현재] 카테고리 `score`는 관심사 상위 3개를 고르는 데 사용합니다. 행동 선택은 기존처럼 선호 카테고리 기사 안에서 균등 추출합니다. 제목의 세부 주제 및 독자별 선호 강도를 행동에 반영하는 것은 후속 작업입니다.
+[현재] 카테고리 `score`는 관심사 상위 3개를 고르는 데 사용합니다. `agent:local`은 기존 카테고리 내 균등 선택이며, 세부 주제 기반 선택은 아래 `agent:topics`에서 지원합니다.
 
 `node --test tests/nemotron-personas.test.js tests/synthetic-experiment.test.js`는 결정적 선택·중복·잘못된 입력·다운로드 페이지 처리·클릭 없음·클릭 연결·CLI 오프라인 실행·덮어쓰기 차단을 검증합니다. 테스트 입력은 직접 작성한 가상 fixture이며 NVIDIA 원본으로 사칭하지 않습니다.
 
 [계획] 서버 상시 수집을 연결할 때 인증된 독자 ID 매핑, 재시도/중복 처리, 합성 학습 데이터 분리를 기존 수집기와 별도로 검증합니다. 이번 카테고리는 프런트 시연 데이터 기준이므로 백엔드 카테고리와 연결할 때 매핑이 필요합니다. 합성 클릭률로 실제 추천 품질 향상을 주장하지 않습니다.
+
+## 세부 주제 기반 로컬 선택
+
+```powershell
+# 별도 준비·빌드·키·서버 없이 실행하는 비교 시나리오
+npm run agent:topics-demo -- --trials 200 --seed 42 --output data/topic-demo.json
+
+# 변환 버전 3 이상의 Nemotron 독자 + 기본 시연 기사
+npm run agent:topics -- --personas data/nemotron-personas-20-v3-reviewed.json --output data/nemotron-topics.json
+
+# 자체 기사 배열을 사용하면 빌드 없이 실행 가능
+node scripts/run-synthetic-experiment.mjs --selection topics --personas data/nemotron-personas-20-v3-reviewed.json --articles data/articles.json --output data/custom-topics.json
+```
+
+`topics` 모드는 독자의 `interests[].topics`와 기사 제목·요약에서 인식한 주제의 교집합을 사용합니다. 예를 들어 골프 독자에게 축구 기사만 있으면 같은 스포츠 카테고리여도 클릭하지 않습니다. 기사에는 `article_id`, `position`, `title`이 필요하며 `summary`는 선택 문자열입니다. 기사 카테고리·추천 점수·순위는 선택 가중치에 사용하지 않습니다.
+
+독자 주제 가중치는 `matches[].weight`의 최댓값(취미 3, 소개 2, 직업 1)입니다. 제목 일치는 2배, 요약만 일치하면 1배를 곱합니다. 같은 주제가 제목·요약에서 반복되거나 동의어로 반복돼도 한 번만 계산합니다. 겹치는 주제들의 가중치 합에 비례해 후보를 선택합니다. 이는 사람이 정한 가정이며 실제 클릭률을 학습한 모델이 아닙니다. 주제가 없는 구버전 프로필은 `--reclassify`로 먼저 갱신하세요.
+
+관련 후보가 있으면 `behavior.preferred_click_probability`(변환 기본값 0.7)로 클릭 여부를 결정합니다. 관련 후보가 없으면 항상 클릭하지 않습니다. 카테고리 모드의 `other_click_probability`는 이 모드에 적용하지 않습니다. 기존 behavior 설정은 보존하고 실제 적용 정책은 결과의 `decision.policy: topic-overlap-v1`로 구분합니다. `decision.reason`은 `matched_topic`, `probability_skip`, `no_matching_topic` 중 하나이고, `candidate_scores`에는 기사별 가중치·일치 주제·근거 필드가 있습니다. 이벤트 API 형식은 바꾸지 않습니다.
+
+같은 seed·독자·기사 내용에서는 동일한 선택을 만들며 후보 순서가 바뀌어도 선택은 같습니다. 시나리오 반복은 `seed:회차`로 별도 난수를 사용합니다. 시간·이벤트 UUID는 매번 달라집니다. 기사 추출은 주제 언급을 찾는 것이므로 ‘AI에 대한 관심 감소’ 기사도 AI 주제입니다. 문맥·정서·새로운 동의어를 이해하는 언어 모델은 아닙니다.
+
+`examples/topic-selection-scenario.json`은 직접 작성한 독자 5명(골프·축구·AI·사진·정원)과 가상 기사 6건입니다. NVIDIA 데이터나 실제 수집 기사로 표시하지 않습니다. 매 회차 모두에게 같은 기사 목록을 제공하며 정원 기사는 없어 클릭 없음 대조군으로 사용합니다. 출력은 독자별 선택 횟수·클릭 없음 사유·첫 회차의 전체 이벤트와 제공 기록입니다. 모든 회차에서 클릭의 독자·기사·impression 연결을 검사한 후 `verified_click_links`로 집계합니다. 단순한 규칙 동작 검증이며 실제 추천 성능·CTR·상시 방문을 검증하지 않습니다.
+
+`node --test tests/topic-selection.test.js`는 같은 카테고리의 다른 주제 구분, 제목/요약 가중치, 중복 주제, 선호 강도, 무관한 후보 클릭 방지, 추천 점수/순서 무시, 재현성, 이벤트 연결과 키 없는 CLI 실행을 검증합니다.

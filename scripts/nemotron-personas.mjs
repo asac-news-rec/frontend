@@ -57,6 +57,15 @@ export function inferInterests(row) {
  }).filter(item=>item.evidence.length).sort((a,b)=>b.score-a.score).slice(0,3);
 }
 
+// Article text describes a subject, not a reader's liking/disliking of that subject.
+export function extractArticleTopics(text) {
+ if(typeof text!=='string')throw new Error('INVALID_ARTICLE_TEXT');
+ return Object.entries(TOPICS).flatMap(([category,words])=>{
+  const topics=new Set(words.filter(word=>keywordPattern(word).test(text)).map(topicOf));
+  return [...topics].map(topic=>({category,topic}));
+ });
+}
+
 export function reclassifyPersona(persona) {
  if(persona?.is_synthetic!==true || typeof persona.origin_persona_id!=='string' || persona.reader_id!==`synthetic-nemotron-${hash(persona.origin_persona_id).slice(0,24)}` || typeof persona.persona!=='string')throw new Error('INVALID_GENERATED_PERSONA');
  const fields=persona.source_fields??Object.fromEntries([...persona.persona.matchAll(/(?:^|\n)(persona|professional_persona|hobbies_and_interests|skills_and_expertise): ([\s\S]*?)(?=\n(?:persona|professional_persona|hobbies_and_interests|skills_and_expertise): |$)/g)].map(m=>[m[1],m[2]]));
