@@ -2,7 +2,8 @@ import http from 'k6/http';
 import {check,sleep} from 'k6';
 import execution from 'k6/execution';
 import crypto from 'k6/crypto';
-import {Counter} from 'k6/metrics';
+import {Counter,Trend,Rate} from 'k6/metrics';
+import {createCollectionObserver} from './collection-observability.mjs';
 import {dataset,origin,validFeed,ackState} from './model.mjs';
 import {interestCategories,interestClicks} from './interest.mjs';
 import {recommendationSnapshot} from './interest-load.mjs';
@@ -17,9 +18,11 @@ const likeEvery=Number(__ENV.LIKE_EVERY),recommendEvery=Number(__ENV.RECOMMEND_E
 export const options={noCookiesReset:true,maxRedirects:0,systemTags:['status','method','name','scenario','expected_response'],
  scenarios:{collection:{executor:'constant-vus',vus:readers,duration:`${duration}s`,gracefulStop:'0s'}},thresholds:{checks:['rate==1']}};
 const completed=new Counter('completed_visits'),accepted=new Counter('events_accepted'),duplicates=new Counter('events_duplicate');
-let state;
+const observer=createCollectionObserver({Counter,Trend,Rate});
+// k6 abort interrupts the VU without running finally; flush active delivery first.
+let state,beforeAbort;
 function json(response){try{return response.json();}catch{return null;}}
-function ensure(ok,name){check(ok,{[name]:v=>Boolean(v)});if(!ok)execution.test.abort(name);}
+function ensure(ok,name){check(ok,{[name]:v=>Boolean(v)});if(!ok){beforeAbort?.(name);execution.test.abort(name);}}
 function audit(row){console.log(JSON.stringify(row));}
 function uuid(){const bytes=new Uint8Array(crypto.randomBytes(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const h=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;}
 function local(path,value){
@@ -28,6 +31,7 @@ function local(path,value){
  ensure(response.status===200,'state_checkpoint_available');return json(response);
 }
 function params(name){return {headers:{Origin:base,'Content-Type':'application/json',...(__ENV.COLLECT_SIMULATOR_TOKEN?{'X-News-Simulator-Token':__ENV.COLLECT_SIMULATOR_TOKEN}:{})},timeout:'10s',redirects:0,tags:{name}};}
+function remote(method,path,body,name){return observer.request(name,()=>http.request(method,base+path,body,params(name)));}
 function save(slot){
  const cookies=http.cookieJar().cookiesForURL(base);
  state.cookies={};
@@ -35,16 +39,17 @@ function save(slot){
  state.revision=local('/reader/'+slot,state).revision;
 }
 function session(slot){
- const response=http.post(base+'/api/behavior/session',JSON.stringify({reader_id:state.reader_id}),params('behavior/session'));
+ const response=remote('POST','/api/behavior/session',JSON.stringify({reader_id:state.reader_id}),'behavior/session');
  ensure(response.status===200&&json(response)?.reader_id===state.reader_id,'collection_session_ready');save(slot);
  if(__ENV.COLLECT_SIMULATOR_TOKEN)ensure(json(response)?.source==='simulator','simulator_session_required');
 }
 export function setup(){
+ observer.initialize();
  const meta=local('/meta');
- const response=http.get(base+'/api/behavior/status',params('behavior/status'));
+ const response=remote('GET','/api/behavior/status',null,'behavior/status');
  ensure(response.status===200&&json(response)?.enabled===true,'collection_enabled_preflight');
  if(__ENV.COLLECT_SIMULATOR_TOKEN)ensure(json(response)?.source==='simulator','simulator_source_preflight');
- const categories=http.post(base+'/api/v1/category',null,params('category'));
+ const categories=remote('POST','/api/v1/category',null,'category');
  const list=json(categories)?.category_list;
  ensure(categories.status===200&&Array.isArray(list)&&input.groups.every(g=>interestCategories(g.reader).every(c=>list.includes(c))),'interest_categories_available');
  audit({kind:'run_config',run_id:meta.run_id,mode:'collect',selection:'interest',readers,groups:input.groups.length,interval_min_seconds:min,interval_max_seconds:max,view_policy:'synthetic-contiguous-5-v1',exposure_duration_ms:1000});
@@ -54,11 +59,18 @@ function eventFor(kind,item){return {event_id:uuid(),event_type:kind,event_time:
 function deliver(slot,context,item){
  const event=state.pending.event,payload=JSON.stringify({events:[event]});
  audit({...context,kind:'event_intent',article_id:item.article_id,event});
+ let confirmed=false,reported=false;
+ const unconfirmed=reason=>{if(!confirmed&&!reported){reported=true;observer.eventUnconfirmed();audit({...context,kind:'event_unconfirmed',event_id:event.event_id,reason});}};
+ beforeAbort=unconfirmed;
+ try{
  for(let attempt=0;attempt<3;attempt++){
-  const response=http.post(base+'/api/behavior/events',payload,params('behavior/events'));
+  observer.eventAttempt(attempt);
+  const response=remote('POST','/api/behavior/events',payload,'behavior/events');
   const body=json(response),status=ackState(response.status,body,event.event_id);
+  audit({...context,kind:'event_delivery_attempt',event_id:event.event_id,attempt:attempt+1,http_status:response.status,ack_status:status});
   if(__ENV.COLLECT_SIMULATOR_TOKEN&&response.status===200)ensure(body?.source==='simulator','simulator_event_source_required');
   if(status==='accepted'||status==='duplicate'){
+   confirmed=true;
    (status==='accepted'?accepted:duplicates).add(1);
    audit({...context,kind:'event_ack',article_id:item.article_id,event_id:event.event_id,status});
    if(event.event_type==='article_open'){state.clicks++;state.seen[item.article_id]=(state.seen[item.article_id]||0)+1;}
@@ -73,10 +85,14 @@ function deliver(slot,context,item){
   if(Number.isFinite(backoff)&&backoff>30)break;
   if(attempt<2)sleep(Math.max(2**attempt,Number.isFinite(backoff)?backoff:0));
  }
- audit({...context,kind:'event_unconfirmed',event_id:event.event_id});ensure(false,'event_ack_verified');
+ ensure(false,'event_ack_verified');
+ }finally{
+  beforeAbort=undefined;
+  unconfirmed('delivery_exception');
+ }
 }
 function probe(context,group,phase){
- const response=http.post(base+'/api/v1/news/feed','{"sort_by":"recommended"}',params('news/recommended'));
+ const response=remote('POST','/api/v1/news/feed','{"sort_by":"recommended"}','news/recommended');
  const feed=json(response);
  const empty=feed?.collection_enabled===true&&(feed.reader_id===undefined||feed.reader_id===state.reader_id)&&typeof feed.request_id==='string'&&Number.isFinite(Date.parse(feed.served_at))&&Array.isArray(feed.items)&&feed.items.length===0;
  ensure(response.status===200&&(validFeed(feed,state.reader_id)||empty),'recommendation_response_verified');
@@ -89,7 +105,7 @@ export default function(data){
   for(const [name,value] of Object.entries(state.cookies))http.cookieJar().set(base,name,value,{path:'/',secure:base.startsWith('https:')});
  }
  if(Date.now()<state.next_at){sleep(Math.min(30,(state.next_at-Date.now())/1000));return;}
- const issued=http.post(base+'/api/v1/user/anonymous',null,params('user/anonymous')),id=json(issued)?.reader_id;
+ const issued=remote('POST','/api/v1/user/anonymous',null,'user/anonymous'),id=json(issued)?.reader_id;
  ensure(issued.status===200&&typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id),'backend_reader_issued');
  ensure(state.reader_id===null||state.reader_id===id,'same_reader_after_resume');
  state.reader_id=id;save(slot);
@@ -98,7 +114,7 @@ export default function(data){
  if(recommendEvery&&!state.baseline_done){probe(context,group,state.visits===0&&state.clicks===0?'baseline':'first_observation');state.baseline_done=true;save(slot);}
  if(state.queue===null){
   const filter={category:interestCategories(group.reader)[0]};
-  const response=http.post(base+'/api/v1/news/feed',JSON.stringify(filter),params('news/feed')),feed=json(response);
+  const response=remote('POST','/api/v1/news/feed',JSON.stringify(filter),'news/feed'),feed=json(response);
   if(response.status!==200||!validFeed(feed,id))audit({...context,kind:'feed_validation_failed',http_status:response.status,collection_enabled:feed?.collection_enabled,item_count:Array.isArray(feed?.items)?feed.items.length:null,has_request_id:typeof feed?.request_id==='string',has_served_at:Number.isFinite(Date.parse(feed?.served_at)),reader_matches:feed?.reader_id===undefined||feed.reader_id===id});
   ensure(response.status===200&&validFeed(feed,id),'feed_and_served_ack_verified');
   audit({...context,kind:'feed',filter,served_at:feed.served_at,items:feed.items.map(i=>({article_id:i.article_id,impression_id:i.impression_id,position:i.position,category:i.category}))});
@@ -130,7 +146,7 @@ export default function(data){
   if(!state.pending){state.pending={kind:'like_api',event:eventFor('like',item),attempted:false};save(slot);}
   const replay=state.pending.attempted;state.pending.attempted=true;save(slot);
   audit({...context,kind:'like_intent',article_id:item.article_id,recovery:replay});
-  const response=http.put(base+'/api/v1/news/'+encodeURIComponent(item.article_id)+'/like',null,params('news/like')),result=json(response);
+  const response=remote('PUT','/api/v1/news/'+encodeURIComponent(item.article_id)+'/like',null,'news/like'),result=json(response);
   ensure(response.status===200&&result?.article_id===item.article_id&&result?.is_liked===true&&typeof result.changed==='boolean','like_state_verified');
   if(replay&&!result.changed){audit({...context,kind:'like_ambiguous',article_id:item.article_id});ensure(false,'LIKE_RECOVERY_REQUIRES_RECONCILIATION');}
   audit({...context,kind:'like_result',article_id:item.article_id,changed:result.changed});
@@ -141,4 +157,4 @@ export default function(data){
  state.visits++;state.queue=null;state.cursor=0;state.next_at=nextVisitAt(Date.now(),min,max,Math.random(),Number(__ENV.COLLECT_NIGHT_MULTIPLIER));save(slot);
  audit({...context,kind:'visit_completed'});completed.add(1);
 }
-export function handleSummary(data){return {[__ENV.SUMMARY_PATH]:JSON.stringify({mode:'collect',inference_verified:false,notes:'HTTP metrics include localhost encrypted checkpoint requests. State summary is cumulative; audit/metrics cover this process only.',metrics:data.metrics},null,2)};}
+export function handleSummary(data){return {[__ENV.SUMMARY_PATH]:JSON.stringify({mode:'collect',metrics_version:2,inference_verified:false,notes:'Built-in HTTP metrics include local checkpoints; remote_* metrics exclude them. elapsed_ms includes connection setup and waiting, not just HTTP transfer. Retries count actual additional sends within one delivery loop, not checkpoint replay across runs. Missing route samples mean not called, not zero latency. State summary is cumulative; audit/metrics cover this process only.',metrics:data.metrics},null,2)};}
