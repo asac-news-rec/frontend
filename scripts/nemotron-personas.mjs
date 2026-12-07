@@ -17,26 +17,43 @@ const TOPICS = {
 const TEXT_FIELDS = ['persona','professional_persona','hobbies_and_interests','skills_and_expertise'];
 // Hobbies are stronger evidence than job descriptions; skills alone are not preferences.
 const INTEREST_FIELDS = {hobbies_and_interests:3,persona:2,professional_persona:1};
+const TOPIC_GROUPS = [
+ ['인공지능','AI'],['미술','미술관','전시','그림'],['독서','책 읽기'],
+ ['골프','라운딩'],['달리기','러닝'],['드라마','넷플릭스'],['메이크업','뷰티'],
+];
+const topicOf = keyword => TOPIC_GROUPS.find(group=>group.includes(keyword))?.[0]??keyword;
+// Korean particles are allowed, arbitrary compound words are not (시집간, 사회운동).
+const END = '(?=$|[^가-힣A-Za-z]|(?:에는|에서는|에서|으로|이랑|하고|처럼|보다|까지|부터|이나|이며|에|의|은|는|이|가|을|를|와|과|도|만|로|랑|길)(?=$|[^가-힣A-Za-z]))';
+function keywordPattern(keyword) {
+ const variants={
+  '책 읽기':'책(?:을|도)?\\s*읽(?:기|는|고|으며|는다|습니다|어요)?',
+  '산책':'산책(?:로|길|하며|하는|한다)?',
+  '헬스':'헬스(?:장)?','골프':'골프(?:장)?','복지':'복지(?:관)?',
+  '문학':'문학(?:적(?:인)?)?','예술':'예술(?:적(?:인)?)?',
+ };
+ const body=variants[keyword]??keyword;
+ return new RegExp(`(?<![가-힣A-Za-z])${body}${END}`,'gi');
+}
 export function inferInterests(row) {
  return Object.entries(TOPICS).map(([category,words])=>{
   const matches=[];
   for(const [field,weight] of Object.entries(INTEREST_FIELDS)) {
    const text=row[field]??'';
-   for(const sentence of text.split(/[.!?\n]+/).map(s=>s.trim()).filter(Boolean)) {
+   for(const sentence of text.split(/(?:하지만|지만|반면에?|그런데|[.!?\n,;])+/).map(s=>s.trim()).filter(Boolean)) {
     for(const keyword of words) {
-     const pattern=/^[A-Z]+$/.test(keyword)?new RegExp(`(?<![A-Za-z])${keyword}(?![A-Za-z])`,'i'):new RegExp(keyword);
-     const match=pattern.exec(sentence);
-     if(!match)continue;
+     for(const match of sentence.matchAll(keywordPattern(keyword))) {
      // Conservative local exclusion only, not general Korean sentiment understanding.
-     const tail=sentence.slice(match.index+keyword.length);
+     const tail=sentence.slice(match.index+match[0].length);
      if(/^[^,;]{0,24}?(?:관심(?:이|은|도)?\s*없|좋아하지\s*않|즐기지\s*않|싫어|기피)/.test(tail))continue;
-     matches.push({keyword,field,excerpt:sentence,weight});
+     matches.push({keyword,topic:topicOf(keyword),field,excerpt:sentence,weight});
+     }
     }
    }
   }
   const evidence=[...new Set(matches.map(m=>m.keyword))];
-  const score=evidence.reduce((sum,word)=>sum+Math.max(...matches.filter(m=>m.keyword===word).map(m=>m.weight)),0);
-  return {category,evidence,matches,score};
+  const topics=[...new Set(matches.map(m=>m.topic))];
+  const score=topics.reduce((sum,topic)=>sum+Math.max(...matches.filter(m=>m.topic===topic).map(m=>m.weight)),0);
+  return {category,evidence,topics,matches,score};
  }).filter(item=>item.evidence.length).sort((a,b)=>b.score-a.score).slice(0,3);
 }
 
@@ -44,7 +61,7 @@ export function reclassifyPersona(persona) {
  if(persona?.is_synthetic!==true || typeof persona.origin_persona_id!=='string' || persona.reader_id!==`synthetic-nemotron-${hash(persona.origin_persona_id).slice(0,24)}` || typeof persona.persona!=='string')throw new Error('INVALID_GENERATED_PERSONA');
  const fields=persona.source_fields??Object.fromEntries([...persona.persona.matchAll(/(?:^|\n)(persona|professional_persona|hobbies_and_interests|skills_and_expertise): ([\s\S]*?)(?=\n(?:persona|professional_persona|hobbies_and_interests|skills_and_expertise): |$)/g)].map(m=>[m[1],m[2]]));
  if(typeof fields.persona!=='string'||!fields.persona.trim()||TEXT_FIELDS.some(f=>fields[f]!==undefined&&typeof fields[f]!=='string'))throw new Error('INVALID_SOURCE_FIELDS');
- return {...persona,source_fields:fields,interests:inferInterests(fields),provenance:{...persona.provenance,transform_version:2}};
+ return {...persona,source_fields:fields,interests:inferInterests(fields),provenance:{...persona.provenance,transform_version:3}};
 }
 const hash = value => createHash('sha256').update(value).digest('hex');
 export function unitRandom(seed, key) { return parseInt(hash(`${seed}\0${key}`).slice(0,13),16) / 0x10000000000000; }
@@ -70,7 +87,7 @@ export function convertPersonas(rows, {count=20, seed='42', source={}}={}) {
    source_fields:Object.fromEntries(TEXT_FIELDS.filter(field=>typeof row[field]==='string').map(field=>[field,row[field]])),
    is_synthetic:true,
    origin_persona_id:uuid,
-   provenance:{dataset:DATASET,url:DATASET_URL,license:'CC-BY-4.0',...source,row_sha256:hash(JSON.stringify(row)),transform_version:2},
+   provenance:{dataset:DATASET,url:DATASET_URL,license:'CC-BY-4.0',...source,row_sha256:hash(JSON.stringify(row)),transform_version:3},
    profile:{age:row.age??null,occupation:row.occupation??null,province:row.province??null},
    interests,
    behavior:{policy:'keyword-category-v1',assumption:true,preferred_click_probability:0.7,other_click_probability:0.05},

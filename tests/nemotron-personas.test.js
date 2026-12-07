@@ -44,7 +44,7 @@ test('reclassification preserves identity, order-independent source hashes and o
  const updated=reclassifyPersona(legacy);
  for(const field of ['reader_id','origin_persona_id','persona','profile','behavior'])assert.deepEqual(updated[field],legacy[field]);
  assert.equal(updated.provenance.row_sha256,legacy.provenance.row_sha256);
- assert.equal(updated.provenance.transform_version,2);
+ assert.equal(updated.provenance.transform_version,3);
  assert.deepEqual(updated.interests,original.interests);
  assert.throws(()=>reclassifyPersona({...legacy,is_synthetic:false}),/INVALID_GENERATED/);
  assert.throws(()=>reclassifyPersona({...legacy,source_fields:{persona:42}}),/INVALID_SOURCE_FIELDS/);
