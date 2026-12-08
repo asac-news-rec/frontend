@@ -6,6 +6,7 @@ COPY src ./src
 COPY server ./server
 COPY scripts ./scripts
 COPY tests ./tests
+COPY examples/topic-selection-scenario.json ./examples/topic-selection-scenario.json
 COPY services/logging-server/*.mjs ./services/logging-server/
 RUN npm run check && npm test && npm run build
 
