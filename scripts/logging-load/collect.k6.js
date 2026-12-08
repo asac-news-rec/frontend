@@ -1,3 +1,5 @@
+import {SharedArray} from 'k6/data';
+import {nemotronDataset,isNemotron,topicSnapshot} from './nemotron-input.mjs';
 import http from 'k6/http';
 import {check,sleep} from 'k6';
 import execution from 'k6/execution';
@@ -12,7 +14,8 @@ import {viewedArticles} from './collection-view.mjs';
 
 const base=origin(__ENV.BASE_URL,__ENV.ALLOW_REMOTE_LOAD);
 if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(__ENV.COLLECT_STATE_URL||'')||!__ENV.COLLECT_STATE_TOKEN)throw new Error('USE_COLLECTION_RUNNER');
-const input=dataset(JSON.parse(open(__ENV.PATTERNS)),JSON.parse(open(__ENV.MAPPING)));
+const sharedProfiles=__ENV.PERSONAS?new SharedArray('nemotron-profiles',()=>nemotronDataset(JSON.parse(open(__ENV.PERSONAS))).groups):null;
+const input=sharedProfiles?{groups:sharedProfiles}:dataset(JSON.parse(open(__ENV.PATTERNS)),JSON.parse(open(__ENV.MAPPING)));
 const readers=Number(__ENV.VUS),duration=Number(__ENV.DURATION_SECONDS),min=Number(__ENV.COLLECT_MIN_INTERVAL_SECONDS),max=Number(__ENV.COLLECT_MAX_INTERVAL_SECONDS);
 const likeEvery=Number(__ENV.LIKE_EVERY),recommendEvery=Number(__ENV.RECOMMEND_EVERY);
 export const options={noCookiesReset:true,maxRedirects:0,systemTags:['status','method','name','scenario','expected_response'],
@@ -20,7 +23,7 @@ export const options={noCookiesReset:true,maxRedirects:0,systemTags:['status','m
 const completed=new Counter('completed_visits'),accepted=new Counter('events_accepted'),duplicates=new Counter('events_duplicate');
 const observer=createCollectionObserver({Counter,Trend,Rate});
 // k6 abort interrupts the VU without running finally; flush active delivery first.
-let state,beforeAbort;
+let state,beforeAbort,observedThisRun=false;
 function json(response){try{return response.json();}catch{return null;}}
 function ensure(ok,name){check(ok,{[name]:v=>Boolean(v)});if(!ok){beforeAbort?.(name);execution.test.abort(name);}}
 function audit(row){console.log(JSON.stringify(row));}
@@ -52,7 +55,7 @@ export function setup(){
  const categories=remote('POST','/api/v1/category',null,'category');
  const list=json(categories)?.category_list;
  ensure(categories.status===200&&Array.isArray(list)&&input.groups.every(g=>interestCategories(g.reader).every(c=>list.includes(c))),'interest_categories_available');
- audit({kind:'run_config',run_id:meta.run_id,mode:'collect',selection:'interest',readers,groups:input.groups.length,interval_min_seconds:min,interval_max_seconds:max,view_policy:'synthetic-contiguous-5-v1',exposure_duration_ms:1000});
+ audit({kind:'run_config',run_id:meta.run_id,mode:'collect',selection:__ENV.PERSONAS?'nemotron-topics-v1':'interest',readers,groups:input.groups.length,interval_min_seconds:min,interval_max_seconds:max,view_policy:'synthetic-contiguous-5-v1',exposure_duration_ms:1000});
  return {run_id:meta.run_id};
 }
 function eventFor(kind,item){return {event_id:uuid(),event_type:kind,event_time:new Date().toISOString(),impression_id:item.impression_id,page_type:'list'};}
@@ -96,7 +99,7 @@ function probe(context,group,phase){
  const feed=json(response);
  const empty=feed?.collection_enabled===true&&(feed.reader_id===undefined||feed.reader_id===state.reader_id)&&typeof feed.request_id==='string'&&Number.isFinite(Date.parse(feed.served_at))&&Array.isArray(feed.items)&&feed.items.length===0;
  ensure(response.status===200&&(validFeed(feed,state.reader_id)||empty),'recommendation_response_verified');
- audit({...context,kind:'recommendation_snapshot',phase,served_at:feed.served_at,filter:{sort_by:'recommended'},...recommendationSnapshot(feed.items,interestCategories(group.reader),state.seen,10)});
+ audit({...context,kind:'recommendation_snapshot',phase,served_at:feed.served_at,filter:{sort_by:'recommended'},request_id:feed.request_id,...recommendationSnapshot(feed.items,interestCategories(group.reader),state.seen,10),...topicSnapshot(group.reader,[...feed.items].sort((a,b)=>a.position-b.position).slice(0,10))});
 }
 export default function(data){
  const slot=execution.vu.idInTest-1,group=input.groups[slot%input.groups.length];
@@ -108,12 +111,13 @@ export default function(data){
  const issued=remote('POST','/api/v1/user/anonymous',null,'user/anonymous'),id=json(issued)?.reader_id;
  ensure(issued.status===200&&typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id),'backend_reader_issued');
  ensure(state.reader_id===null||state.reader_id===id,'same_reader_after_resume');
+ if(isNemotron(group.reader)){ensure(!state.persona_reader_key||state.persona_reader_key===group.reader.reader_key,'same_persona_after_resume');state.persona_reader_key=group.reader.reader_key;}
  state.reader_id=id;save(slot);
  const context={run_id:data.run_id,reader_slot:slot,vu:execution.vu.idInTest,reader_id:id,reader_key:group.reader.reader_key,persona:group.reader.origin_persona_id,visit:state.visits};
  audit({...context,kind:'reader_binding'});session(slot);
- if(recommendEvery&&!state.baseline_done){probe(context,group,state.visits===0&&state.clicks===0?'baseline':'first_observation');state.baseline_done=true;save(slot);}
+ if(recommendEvery&&!observedThisRun){probe(context,group,state.visits===0&&state.clicks===0?'baseline':'before_activity');observedThisRun=true;state.baseline_done=true;save(slot);}
  if(state.queue===null){
-  const filter={category:interestCategories(group.reader)[0]};
+  const filter=isNemotron(group.reader)?{}:{category:interestCategories(group.reader)[0]};
   const response=remote('POST','/api/v1/news/feed',JSON.stringify(filter),'news/feed'),feed=json(response);
   if(response.status!==200||!validFeed(feed,id))audit({...context,kind:'feed_validation_failed',http_status:response.status,collection_enabled:feed?.collection_enabled,item_count:Array.isArray(feed?.items)?feed.items.length:null,has_request_id:typeof feed?.request_id==='string',has_served_at:Number.isFinite(Date.parse(feed?.served_at)),reader_matches:feed?.reader_id===undefined||feed.reader_id===id});
   ensure(response.status===200&&validFeed(feed,id),'feed_and_served_ack_verified');
@@ -122,8 +126,8 @@ export default function(data){
   const viewed=viewedArticles(feed.items,state.visits);
   audit({...context,kind:'view_plan',policy:'synthetic-contiguous-5-v1',duration_ms:1000,items:viewed.map(i=>({article_id:i.article_id,impression_id:i.impression_id}))});
   const choice=interestClicks(group.reader,viewed,pattern.clicks.length,state.visits,state.seen);
-  ensure(choice.eligible>0,'interest_articles_available');
-  audit({...context,kind:'interest_selection',requested:choice.requested,shortfall:choice.shortfall,selected:choice.selected.map(i=>({article_id:i.article_id,category:i.category}))});
+  if(!isNemotron(group.reader))ensure(choice.eligible>0,'interest_articles_available');
+  audit({...context,kind:'interest_selection',policy:choice.policy,decision:choice.decision,requested:choice.requested,shortfall:choice.shortfall,selected:choice.selected.map(i=>({article_id:i.article_id,category:i.category}))});
   state.queue=[...viewed.map(item=>({kind:'exposure',item})),...choice.selected.flatMap(item=>[{kind:'open',item},{kind:'like',item}])];state.cursor=0;save(slot);
  }
  while(state.cursor<state.queue.length){

@@ -23,7 +23,7 @@ export async function interestReport(rows){
   if(row.kind==='like_result'&&row.changed)reader.like_api_changes++;
   if(row.kind==='recommendation_snapshot'){
    reader.recommendation_queries++;
-   if(row.phase==='baseline')reader.baseline=row;
+   if(['baseline','before_activity','first_observation'].includes(row.phase))reader.baseline=row;
    else reader.latest_recommendation=row;
   }
  }
@@ -37,7 +37,8 @@ export async function interestReport(rows){
  const result=[...readers.values()].map(({articles,...r})=>{
   const before=r.baseline?.interest_match_ratio,after=r.latest_recommendation?.interest_match_ratio;
   return {...r,unique_clicked_articles:articles.size,repeat_clicks:r.clicks-articles.size,
-   interest_match_delta:typeof before==='number'&&typeof after==='number'?after-before:null};
+   interest_match_delta:typeof before==='number'&&typeof after==='number'?after-before:null,
+   topic_match_delta:typeof r.baseline?.topic_match_ratio==='number'&&typeof r.latest_recommendation?.topic_match_ratio==='number'?r.latest_recommendation.topic_match_ratio-r.baseline.topic_match_ratio:null};
  });
  return {run_ids:[...runs],config,actual_readers:result.length,identity_conflicts:identityConflicts,malformed_audit_lines:malformed,
   all_configured_readers_observed:config?result.length===config.readers:null,

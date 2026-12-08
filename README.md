@@ -29,6 +29,8 @@ PR에서 문서와 로깅 Python 테스트만 바뀌면
 
 [현재] `npm run agent:topics-demo`는 같은 기사 목록으로 골프·축구·AI·사진 독자 및 관련 기사가 없는 독자를 비교합니다. `npm run agent:topics -- --personas <변환 파일>`은 Nemotron 독자의 세부 주제와 기사 제목·요약을 비교하는 로컬 실행입니다. 두 모드 모두 LLM·서버 호출이 없습니다.
 
+[현재] `PERSONAS=data/nemotron-personas-100.json`을 지정한 `node scripts/logging-load/collect.mjs`는 기존 k6 암호화 쿠키 저장·재개 방식으로 Nemotron 독자를 유지하고 추천 전후 주제 일치율을 기록합니다. 독자 수는 프로필 수와 동일하며 기존 수집기 상태와 별도 경로를 사용합니다. [쿠키 저장과 추천 비교 실행 절차](docs/behavior-collection/nemotron-personas.md#쿠키를-유지하는-k6-수집과-추천-비교)를 따르세요. 운영 배포·추천 품질 검증 완료를 의미하지 않습니다.
+
 로컬 브라우저 클릭 초기 버전은 같은 문서의 **브라우저 클릭 초기 버전** 절을 따릅니다. 가상 독자 전용 세션에서 화면의 기사를 선택·클릭하고 `article_open`을 실제 로깅 서버로 보냅니다. 일반 화면과 운영 정적 배포의 행동 수집 연결은 아직 없습니다.
 
 같은 소스로 로컬 개발과 GCP Nginx 정적 배포를 지원합니다. 환경별 브랜치는 만들지 않습니다.

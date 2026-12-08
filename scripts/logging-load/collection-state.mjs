@@ -76,6 +76,7 @@ export function openCollectionState({directory,lockDirectory=directory,key,finge
    const old=get(slot);
    if(value.revision!==old.revision)throw new Error('STATE_REVISION_CONFLICT');
    if(old.reader_id&&value.reader_id!==old.reader_id)throw new Error('READER_ID_CHANGED');
+   if(old.persona_reader_key&&value.persona_reader_key!==old.persona_reader_key)throw new Error('PERSONA_READER_CHANGED');
    if(!Number.isSafeInteger(value.exposures??0)||(value.exposures??0)<(old.exposures??0))throw new Error('INVALID_EXPOSURE_COUNT');
    if(!Number.isFinite(value.next_at)||!Number.isSafeInteger(value.visits)||value.visits<old.visits||!value.cookies||typeof value.cookies!=='object'||!Array.isArray(value.liked)||!value.seen||!Number.isSafeInteger(value.clicks)||value.clicks<old.clicks||!Number.isSafeInteger(value.likes)||value.likes<old.likes||!Number.isSafeInteger(value.cursor)||value.cursor<0||(value.queue!==null&&!Array.isArray(value.queue)))throw new Error('INVALID_STATE');
    const next={...value,revision:old.revision+1};
@@ -94,7 +95,7 @@ export function openCollectionState({directory,lockDirectory=directory,key,finge
    }
   }
   const summary=()=>({run_id:meta.run_id,configured_readers:readers,resumed,readers:Array.from({length:readers},(_,slot)=>{
-   const r=get(slot);return {reader_slot:slot,reader_id:r.reader_id,visits:r.visits,clicks:r.clicks,likes:r.likes,exposures:r.exposures??0,next_at:r.next_at,pending:r.pending?.kind??null,inflight:r.queue!==null};
+   const r=get(slot);return {reader_slot:slot,reader_id:r.reader_id,...(r.persona_reader_key?{persona_reader_key:r.persona_reader_key}:{}),visits:r.visits,clicks:r.clicks,likes:r.likes,exposures:r.exposures??0,next_at:r.next_at,pending:r.pending?.kind??null,inflight:r.queue!==null};
   })});
   return {meta,resumed,get,save,summary,close};
  }catch(e){close();throw e;}

@@ -60,9 +60,59 @@ npm run personas:import -- --reclassify --input data/nemotron-personas-20-v2.jso
 
 `node --test tests/nemotron-personas.test.js tests/synthetic-experiment.test.js`는 결정적 선택·중복·잘못된 입력·다운로드 페이지 처리·클릭 없음·클릭 연결·CLI 오프라인 실행·덮어쓰기 차단을 검증합니다. 테스트 입력은 직접 작성한 가상 fixture이며 NVIDIA 원본으로 사칭하지 않습니다.
 
-[계획] 서버 상시 수집을 연결할 때 인증된 독자 ID 매핑, 재시도/중복 처리, 합성 학습 데이터 분리를 기존 수집기와 별도로 검증합니다. 이번 카테고리는 프런트 시연 데이터 기준이므로 백엔드 카테고리와 연결할 때 매핑이 필요합니다. 합성 클릭률로 실제 추천 품질 향상을 주장하지 않습니다.
+[현재] 아래 k6 연결은 서버 발급 ID·암호화 쿠키 재사용과 주제 선택을 지원합니다. 운영 배포·피처 반영·합성 학습 제외는 별도 검증하며, 합성 클릭률로 실제 추천 품질 향상을 주장하지 않습니다.
 
-## 세부 주제 기반 로컬 선택
+## 쿠키를 유지하는 k6 수집과 추천 비교
+
+[현재] `PERSONAS`를 지정하면 main의 `collect.mjs` / `collect.k6.js`와 같은 AES-256-GCM 체크포인트, 쿠키 복구, pending 이벤트 재전송을 사용합니다. 프로필 배열 하나가 독자 코호트입니다. `synthetic-nemotron-...`는 프로필 키이며 인증 ID가 아닙니다. 서버가 발급한 UUID와 `news_reader`, `news_behavior_reader`, `news_behavior` 쿠키를 독자별로 암호화해 저장합니다. 체크포인트와 키 파일을 함께 보존해야 재실행해도 같은 독자입니다. 프로필 키도 암호화 상태에 고정하며 다른 프로필로 바뀌면 실패합니다.
+
+기존 5유형 k6 독자 상태와 Nemotron 상태는 별도 디렉터리를 사용합니다. 입력 JSON 원본, 배열 순서, 서버 URL, 독자 수, LIKE_EVERY는 fingerprint로 보호됩니다. 기존 쿠키가 있는 상태에서 파일을 다시 샘플링하거나 VUS만 바꾸지 마세요. 현재 입력 변경/증원은 자동 마이그레이션하지 않고 실패합니다. 이번 100명 파일은 처음부터 100개 고유 프로필로 시작하며, VUS 기본값도 100입니다. 지정한다면 프로필 수와 같아야 합니다. 작은 표본 테스트에는 별도 입력·상태·출력을 사용하고, 그 상태를 100명 상태라고 취급하지 않습니다.
+
+```powershell
+# k6가 PATH에 있거나 K6_BIN으로 지정되어 있어야 합니다.
+# 토큰은 기존 수집기와 같은 simulator 전용 토큰 파일입니다.
+# 최초 키 파일은 한 번 생성합니다. 이미 있으면 덮어쓰지 않습니다.
+node -e "const f=require('node:fs'),c=require('node:crypto');f.mkdirSync('data/nemotron-collection',{recursive:true});f.writeFileSync('data/nemotron-collection/state.key',c.randomBytes(32).toString('base64'),{flag:'wx',mode:0o600})"
+$env:BASE_URL='https://news-feed-981523912705.asia-northeast3.run.app'
+$env:ALLOW_REMOTE_LOAD='1'
+$env:PERSONAS='data/nemotron-personas-100.json'
+$env:COLLECT_STATE_DIR='data/nemotron-collection/state'
+$env:COLLECT_KEY_FILE='data/nemotron-collection/state.key'
+$env:COLLECT_SIMULATOR_TOKEN_FILE='<기존 simulator 토큰 파일>'
+$env:COLLECT_OUTPUT_PREFIX='data/nemotron-collection/run-01'
+$env:COLLECT_REQUIRE_EXISTING='0'
+$env:DURATION_SECONDS='180'
+$env:COLLECT_INITIAL_SPREAD_SECONDS='60'
+$env:COLLECT_RESUME_SPREAD_SECONDS='60'
+$env:LIKE_EVERY='0'
+$env:RECOMMEND_EVERY='1'
+$env:COLLECT_VERIFY_AFTER='1'
+node scripts/logging-load/collect.mjs
+
+# 다음 실행: 프로필·키·상태 경로는 유지하고 출력 prefix만 새로 지정
+$env:COLLECT_REQUIRE_EXISTING='1'
+$env:COLLECT_OUTPUT_PREFIX='data/nemotron-collection/run-02'
+node scripts/logging-load/collect.mjs
+```
+
+이 명령 예시는 운영 배포 완료를 뜻하지 않습니다. 기존 원격 인증과 서버 실행 전제는 [서버 수집](server-collection.md)을 따릅니다. 파일은 Git에서 제외하고 Windows에서도 키 파일 ACL을 제한합니다. 컨테이너에서도 `PERSONAS` 파일을 입력 볼륨으로 전달하고 기존 tini/flock 진입점을 유지합니다. 본 코드가 포함된 이미지가 필요합니다.
+
+Nemotron 모드는 카테고리 필터 없는 피드에서 실제 노출 대상으로 정한 최대 5개 기사의 제목/요약을 관심 주제와 비교합니다. 매 방문 최대 한 번 클릭하며 관련 주제가 없으면 노출만 쌓습니다. 로컬의 주제·가중치 규칙을 공유하고 방문별 결정에는 k6/Node 공통의 결정적 32비트 해시 난수를 사용합니다(로컬 실험의 SHA-256 난수와 선택 결과가 같다고 보장하지 않습니다). 선택된 queue와 event_id는 먼저 저장하고 재시도 때 그대로 재사용합니다. 한국어 시연 카테고리를 서버 카테고리에 임의로 치환하지 않습니다.
+
+Nemotron의 기본 `RECOMMEND_EVERY=1`, `COLLECT_VERIFY_AFTER=1`입니다. 매 실행 첫 방문 전(`baseline` 또는 `before_activity`)과 행동 후(`after_activity`)에 **카테고리 필터 없이** `sort_by=recommended`를 조회합니다. 추천 기사·순위·점수·model_version·features_as_of(서버가 제공하는 경우), 관심 주제 일치율, 일치 근거를 보존합니다. 종료 검증은 저장된 쿠키로 같은 독자인지 다시 확인하고, 클릭 이력이 없는 공통 대조 독자 한 명과 비교합니다. 갱신된 쿠키도 암호화 상태에 저장하며 방문 예정 시각은 바꾸지 않습니다.
+
+`*-audit.jsonl`에는 선택 근거/전후 추천, `*-state-summary.json`에는 프로필↔서버 독자와 누적 행동 수, `*-verification.json`에는 동일 독자 확인·대조군·주제 일치율이 있습니다. 쿠키 값은 보고서에 포함하지 않습니다. 재시작 후 방문 예정 시각이 아직 오지 않았다면 행동이 없을 수 있고, 이 경우 검증 성공으로 간주하지 않습니다. 피처 반영 지연·모델/fallback 경로는 별도 확인해야 하므로 `personalization_verified`는 자동으로 true가 되지 않습니다. 합성 관심사 일치율은 실제 사용자 추천 만족도 지표가 아닙니다.
+
+오프라인 통합 검증은 `tests/integration/nemotron-collection.mjs`입니다. 실제 k6와 로컬 HTTP fixture로 쿠키 암호화·재시작 동일 독자·ACK 유실 후 중복 처리·추천 전후 기록을 확인합니다. Docker에서 외부 네트워크를 끄고 실행하며 운영 추천 품질 테스트로 표시하지 않습니다.
+
+```powershell
+# 저장소 루트. 기존 로컬 수집기 이미지의 Node/k6를 사용하고 코드는 읽기 전용 마운트합니다.
+docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,mode=1777 -e NEMOTRON_TEST_READERS=100 --mount "type=bind,source=$($PWD.Path),target=/app,readonly" --entrypoint node news-behavior-collector:local tests/integration/nemotron-collection.mjs
+```
+
+기본 fixture는 3명이며 `NEMOTRON_TEST_READERS=100`은 직접 작성한 가상 fixture 100명으로 두 번 실행합니다. NVIDIA 원본이나 운영 추천 모델을 검증하는 테스트가 아닙니다. 100명은 30초에 걸쳐 분산 시작하고 각 실행은 60초 수집 후 같은 쿠키의 추천 검증을 수행합니다. k6 `SharedArray`로 전체 프로필 검사를 한 번만 수행하여 VU마다 전체 입력을 다시 검증하지 않습니다.
+
+## 세부 주제 기반 로컬 선택 명령
 
 ```powershell
 # 별도 준비·빌드·키·서버 없이 실행하는 비교 시나리오

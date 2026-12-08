@@ -22,7 +22,7 @@ test('encrypted checkpoint restores cookie, pending event and identity with excl
  const first=openCollectionState(options);
  try{
   assert.throws(()=>openCollectionState(options),/STATE_ALREADY_RUNNING/);
-  const state=first.get(0);state.reader_id='reader';state.cookies={news_reader:'sensitive-cookie'};
+  const state=first.get(0);state.reader_id='reader';state.cookies={news_reader:'sensitive-cookie'};state.persona_reader_key='fixed-profile';
   state.pending={kind:'event',event:{event_id:'fixed-event'}};
   assert.equal(first.save(0,state),1);
   assert.throws(()=>first.save(0,state),/REVISION_CONFLICT/);
@@ -37,6 +37,8 @@ test('encrypted checkpoint restores cookie, pending event and identity with excl
   assert.equal(restored.cookies.news_reader,'sensitive-cookie');assert.equal(restored.pending.event.event_id,'fixed-event');
   assert.equal(restored.next_at,3000);
   assert.throws(()=>second.save(0,{...restored,reader_id:'new-reader'}),/READER_ID_CHANGED/);
+  assert.equal(restored.persona_reader_key,'fixed-profile');
+  assert.throws(()=>second.save(0,{...restored,persona_reader_key:'another-profile'}),/PERSONA_READER_CHANGED/);
  }finally{second.close();}
 });
 test('collection schedule slows KST midnight and schedules from now without catch-up',()=>{
