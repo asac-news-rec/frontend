@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {runInNewContext} from 'node:vm';
 import {createCollectionObserver} from '../scripts/logging-load/collection-observability.mjs';
 import {collectorSource} from './helpers/collector-source.mjs';
-import {ackState} from '../scripts/logging-load/model.mjs';
+import {ackState,validFeed} from '../scripts/logging-load/model.mjs';
 
 function metrics(){
  const values={};
@@ -31,9 +31,9 @@ function collector(responses,overrides={}){
  Object.assign(env,overrides);
  const http={request(method,url,body){sent.push({method,url,body});return responses.shift();},post(){return response(200,{revision:1});},get(){return response(200,{});},cookieJar(){return {cookiesForURL:()=>({})};}};
  const source=collectorSource();
- const ctx={...m,http,__ENV:env,open:()=> '{}',dataset:()=>({groups:[]}),origin:v=>v,createCollectionObserver,ackState,
+ const ctx={...m,http,__ENV:env,open:()=> '{}',dataset:()=>({groups:[]}),origin:v=>v,createCollectionObserver,ackState,validFeed,
   check:()=>true,sleep:()=>{},execution:{test:{abort(name){throw new Error(name);}}},console:{log:s=>audit.push(JSON.parse(s))}};
- const api=runInNewContext(source+'\n;({deliver,local,observer,setState(value){state=value;}})',ctx);
+ const api=runInNewContext(source+'\n;({deliver,local,observer,coldStartRequest,setState(value){state=value;}})',ctx);
  const state={reader_id:'fixture-reader',pending:{kind:'event',event:{event_id:'fixture-event',event_type:'exposure'}},cursor:0,exposures:0};
  api.setState(state);api.observer.initialize();
  return {api,state,audit,sent,m,sum:name=>m.values[name].reduce((a,b)=>a+Number(b),0)};
@@ -89,4 +89,31 @@ test('source failure audit has reason and remains separate from server ACK',()=>
  assert.equal(c.audit.find(r=>r.kind==='event_unconfirmed').reason,'simulator_event_source_required');
  assert.equal(c.audit.find(r=>r.kind==='event_delivery_attempt').ack_status,'accepted');
  assert.equal(c.sum('events_accepted'),0);
+});
+
+test('cold start retries only transient failures and discards unacknowledged feed',()=>{
+ const feed={reader_id:'fixture-reader',collection_enabled:false,collection_retryable:true,request_id:'request',served_at:'2026-12-08T00:00:00Z',items:[{article_id:'article',impression_id:'old',position:1}]};
+ const response=body=>({status:200,json:()=>body});
+ const good=response({...feed,collection_enabled:true,items:[{article_id:'article',impression_id:'new',position:1}]});
+ const c=collector([response(feed),good]);
+ const result=c.api.coldStartRequest('POST','/api/v1/news/feed','{}','news/feed','fixture-reader');
+ assert.equal(result,good);assert.equal(result.json().items[0].impression_id,'new');
+ assert.equal(c.sent.length,2);assert.equal(c.audit[0].reason,'served_ack_timeout');
+ assert.equal(c.sum('event_delivery_attempts'),0);
+ for(const invalid of [{...feed,collection_retryable:false},{...feed,reader_id:'other'},{...feed,items:[]}]){
+  const c=collector([response(invalid)]);
+  c.api.coldStartRequest('POST','/api/v1/news/feed','{}','news/feed','fixture-reader');
+  assert.equal(c.sent.length,1);
+ }
+ for(const status of [401,403,400,302]){
+  const c=collector([{status,json:()=>({})}]);
+  c.api.coldStartRequest('GET','/api/behavior/status',null,'behavior/status');
+  assert.equal(c.sent.length,1);
+ }
+ const exhausted=collector([retry,retry,retry]);
+ assert.equal(exhausted.api.coldStartRequest('GET','/api/behavior/status',null,'behavior/status'),retry);
+ assert.equal(exhausted.sent.length,3);assert.equal(exhausted.audit.length,2);
+ const warmed=collector([{status:0,json:()=>null},good]);
+ assert.equal(warmed.api.coldStartRequest('GET','/api/behavior/status',null,'behavior/status'),good);
+ assert.equal(warmed.sum('remote_requests'),2);assert.equal(warmed.sum('remote_http_failed'),1);
 });

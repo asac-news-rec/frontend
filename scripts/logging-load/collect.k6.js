@@ -30,8 +30,19 @@ function local(path,value){
  const response=value===undefined?http.get(__ENV.COLLECT_STATE_URL+path,params):http.post(__ENV.COLLECT_STATE_URL+path,JSON.stringify(value),params);
  ensure(response.status===200,'state_checkpoint_available');return json(response);
 }
-function params(name){return {headers:{Origin:base,'Content-Type':'application/json',...(__ENV.COLLECT_SIMULATOR_TOKEN?{'X-News-Simulator-Token':__ENV.COLLECT_SIMULATOR_TOKEN}:{})},timeout:'10s',redirects:0,tags:{name}};}
+function params(name){return {headers:{Origin:base,'Content-Type':'application/json',...(__ENV.COLLECT_SIMULATOR_TOKEN?{'X-News-Simulator-Token':__ENV.COLLECT_SIMULATOR_TOKEN}:{})},timeout:name==='user/anonymous'?'20s':'10s',redirects:0,tags:{name}};}
 function remote(method,path,body,name){return observer.request(name,()=>http.request(method,base+path,body,params(name)));}
+// Only read-like requests use this retry loop. Event IDs and like recovery keep their own contracts.
+function coldStartRequest(method,path,body,name,reader){
+ for(let attempt=1;attempt<=3;attempt++){
+  const response=remote(method,path,body,name),payload=json(response);
+  const transport=response.status===0||[502,503,504].includes(response.status);
+  const ackTimeout=reader!==undefined&&response.status===200&&payload?.collection_enabled===false&&payload?.collection_retryable===true&&validFeed({...payload,collection_enabled:true},reader);
+  if((!transport&&!ackTimeout)||attempt===3)return response;
+  audit({kind:'cold_start_retry',route:name,attempt,http_status:response.status,reason:ackTimeout?'served_ack_timeout':'transport_unavailable'});
+  sleep(2**(attempt-1));
+ }
+}
 function save(slot){
  const cookies=http.cookieJar().cookiesForURL(base);
  state.cookies={};
@@ -46,7 +57,7 @@ function session(slot){
 export function setup(){
  observer.initialize();
  const meta=local('/meta');
- const response=remote('GET','/api/behavior/status',null,'behavior/status');
+ const response=coldStartRequest('GET','/api/behavior/status',null,'behavior/status');
  ensure(response.status===200&&json(response)?.enabled===true,'collection_enabled_preflight');
  if(__ENV.COLLECT_SIMULATOR_TOKEN)ensure(json(response)?.source==='simulator','simulator_source_preflight');
  const categories=remote('POST','/api/v1/category',null,'category');
@@ -92,7 +103,7 @@ function deliver(slot,context,item){
  }
 }
 function probe(context,group,phase){
- const response=remote('POST','/api/v1/news/feed','{"sort_by":"recommended"}','news/recommended');
+ const response=coldStartRequest('POST','/api/v1/news/feed','{"sort_by":"recommended"}','news/recommended',state.reader_id);
  const feed=json(response);
  const empty=feed?.collection_enabled===true&&(feed.reader_id===undefined||feed.reader_id===state.reader_id)&&typeof feed.request_id==='string'&&Number.isFinite(Date.parse(feed.served_at))&&Array.isArray(feed.items)&&feed.items.length===0;
  ensure(response.status===200&&(validFeed(feed,state.reader_id)||empty),'recommendation_response_verified');
@@ -114,7 +125,7 @@ export default function(data){
  if(recommendEvery&&!state.baseline_done){probe(context,group,state.visits===0&&state.clicks===0?'baseline':'first_observation');state.baseline_done=true;save(slot);}
  if(state.queue===null){
   const filter={category:interestCategories(group.reader)[0]};
-  const response=remote('POST','/api/v1/news/feed',JSON.stringify(filter),'news/feed'),feed=json(response);
+  const response=coldStartRequest('POST','/api/v1/news/feed',JSON.stringify(filter),'news/feed',id),feed=json(response);
   if(response.status!==200||!validFeed(feed,id))audit({...context,kind:'feed_validation_failed',http_status:response.status,collection_enabled:feed?.collection_enabled,item_count:Array.isArray(feed?.items)?feed.items.length:null,has_request_id:typeof feed?.request_id==='string',has_served_at:Number.isFinite(Date.parse(feed?.served_at)),reader_matches:feed?.reader_id===undefined||feed.reader_id===id});
   ensure(response.status===200&&validFeed(feed,id),'feed_and_served_ack_verified');
   audit({...context,kind:'feed',filter,served_at:feed.served_at,items:feed.items.map(i=>({article_id:i.article_id,impression_id:i.impression_id,position:i.position,category:i.category}))});
