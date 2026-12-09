@@ -22,11 +22,11 @@ export const options={vus:1,iterations:1};
 export default function(){
  observer.initialize();
  state={pending:{event:{event_id:'fixture-event',event_type:'exposure'}},reader_id:'fixture'};
- deliver(0,{},{});
+ try{deliver(0,{},{});}catch(error){if(__ENV.CASE==='retry'&&error.message==='VISIT_DEFERRED')return;throw error;}
  throw new Error('EXPECTED_ABORT_MISSING');
 }
 export function handleSummary({metrics:m}){
- const attempts=__ENV.CASE==='retry'?3:1;
+ const attempts=__ENV.CASE==='retry'?6:1;
  const valid=m.events_unconfirmed.values.count===1&&m.event_delivery_attempts.values.count===attempts;
  return {stdout:(valid?'ABORT_METRICS_OK':'ABORT_METRICS_FAILED')+'\\n'};
 }
@@ -42,7 +42,7 @@ for(const scenario of ['source','session','retry']){
   '--mount',`type=bind,source=${scripts},target=/app/scripts/logging-load,readonly`,
   '--entrypoint','k6','news-behavior-collector:local','run','--quiet','-'],{input,encoding:'utf8',timeout:30000});
  assert.ifError(result.error);
- assert.equal(result.status,108,result.stderr);
+ assert.equal(result.status,scenario==='retry'?0:108,result.stderr);
  assert.match(result.stdout,/ABORT_METRICS_OK/,result.stdout+result.stderr);
- console.log(`${scenario}: real k6 abort recorded one unconfirmed event`);
+ console.log(`${scenario}: real k6 ${scenario==='retry'?'deferred':'aborted'} and recorded one unconfirmed event`);
 }

@@ -27,7 +27,7 @@ export async function verifyCollection(env=process.env){
  const report={created_at:new Date().toISOString(),run_id:summary.run_id,collection_exit_code:summary.exit_code,
   collection:auditCounts(rows),configured_readers:summary.configured_readers,
   cumulative_visits:summary.readers.reduce((n,r)=>n+r.visits,0),
-  pending_readers:summary.readers.filter(r=>r.pending||r.inflight).map(r=>r.reader_slot),
+  pending_readers:summary.readers.filter(r=>r.pending||r.inflight||r.deferred).map(r=>r.reader_slot),
   feature_verification:{status:'not_verified',reason:'Requires authorized BigQuery/Feast access and pipeline completion; API success is insufficient.'},
   comparisons:[],identity_checks:[],personalization_verified:false};
  const output=env.COLLECT_VERIFICATION_OUTPUT?resolve(env.COLLECT_VERIFICATION_OUTPUT):prefix+'-verification.json';

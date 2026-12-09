@@ -15,10 +15,14 @@ if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(__ENV.COLLECT_STATE_URL||'')||!__ENV.COLL
 const input=dataset(JSON.parse(open(__ENV.PATTERNS)),JSON.parse(open(__ENV.MAPPING)));
 const readers=Number(__ENV.VUS),duration=Number(__ENV.DURATION_SECONDS),min=Number(__ENV.COLLECT_MIN_INTERVAL_SECONDS),max=Number(__ENV.COLLECT_MAX_INTERVAL_SECONDS);
 const likeEvery=Number(__ENV.LIKE_EVERY),recommendEvery=Number(__ENV.RECOMMEND_EVERY);
+const maxAttempts=Number(__ENV.COLLECT_HTTP_MAX_ATTEMPTS||6),deferSeconds=Number(__ENV.COLLECT_RETRY_DEFER_SECONDS||300);
+if(!Number.isInteger(maxAttempts)||maxAttempts<1||maxAttempts>6||!Number.isFinite(deferSeconds)||deferSeconds<1)throw new Error('INVALID_RETRY_POLICY');
 export const options={noCookiesReset:true,maxRedirects:0,systemTags:['status','method','name','scenario','expected_response'],
- scenarios:{collection:{executor:'constant-vus',vus:readers,duration:`${duration}s`,gracefulStop:'0s'}},thresholds:{checks:['rate==1']}};
+ scenarios:{collection:{executor:'constant-vus',vus:readers,duration:`${duration}s`,gracefulStop:'300s'}},thresholds:{checks:['rate==1']}};
 const completed=new Counter('completed_visits'),accepted=new Counter('events_accepted'),duplicates=new Counter('events_duplicate');
 const observer=createCollectionObserver({Counter,Trend,Rate});
+const deferredVisits=new Counter('visits_deferred'),recoveredVisits=new Counter('visits_recovered');
+class VisitDeferred extends Error{constructor(route,reason,wait=0){super('VISIT_DEFERRED');this.route=route;this.reason=reason;this.until=Date.now()+Math.max(deferSeconds,wait)*1000;}}
 // k6 abort interrupts the VU without running finally; flush active delivery first.
 let state,beforeAbort;
 function json(response){try{return response.json();}catch{return null;}}
@@ -30,8 +34,27 @@ function local(path,value){
  const response=value===undefined?http.get(__ENV.COLLECT_STATE_URL+path,params):http.post(__ENV.COLLECT_STATE_URL+path,JSON.stringify(value),params);
  ensure(response.status===200,'state_checkpoint_available');return json(response);
 }
-function params(name){return {headers:{Origin:base,'Content-Type':'application/json',...(__ENV.COLLECT_SIMULATOR_TOKEN?{'X-News-Simulator-Token':__ENV.COLLECT_SIMULATOR_TOKEN}:{})},timeout:'10s',redirects:0,tags:{name}};}
+function params(name){return {headers:{Origin:base,'Content-Type':'application/json',...(__ENV.COLLECT_SIMULATOR_TOKEN?{'X-News-Simulator-Token':__ENV.COLLECT_SIMULATOR_TOKEN}:{})},timeout:name==='user/anonymous'?'20s':'10s',redirects:0,tags:{name}};}
 function remote(method,path,body,name){return observer.request(name,()=>http.request(method,base+path,body,params(name)));}
+function retryDelay(response,attempt){
+ const header=response.headers?.['Retry-After'];
+ const delay=header===undefined?0:(/^\d+$/.test(header)?Number(header):(Date.parse(header)-Date.now())/1000);
+ return Math.max(2**attempt,Number.isFinite(delay)?delay:0);
+}
+function requestWithRetry(method,path,body,name,reader,attempts=maxAttempts){
+ for(let attempt=0;attempt<attempts;attempt++){
+  const response=remote(method,path,body,name),payload=json(response);
+  if(reader!==undefined&&payload?.reader_id!==undefined)ensure(payload.reader_id===reader,'retry_reader_identity_verified');
+  const transient=response.status===0||[408,429].includes(response.status)||response.status>=500;
+  const ackTimeout=reader!==undefined&&response.status===200&&payload?.collection_enabled===false&&payload?.collection_retryable===true&&validFeed({...payload,collection_enabled:true},reader);
+  if(reader!==undefined&&response.status===200&&payload?.collection_enabled===false&&!ackTimeout)audit({kind:'collection_disabled_nonretryable',route:name,retryable_marker:payload?.collection_retryable===true});
+  if(!transient&&!ackTimeout)return response;
+  const reason=ackTimeout?'served_ack_timeout':'transient_http',wait=retryDelay(response,attempt);
+  audit({kind:'request_retry',route:name,attempt:attempt+1,max_attempts:attempts,http_status:response.status,reason});
+  if(attempt===attempts-1||wait>30)throw new VisitDeferred(name,reason,wait);
+  sleep(wait);
+ }
+}
 function save(slot){
  const cookies=http.cookieJar().cookiesForURL(base);
  state.cookies={};
@@ -39,17 +62,17 @@ function save(slot){
  state.revision=local('/reader/'+slot,state).revision;
 }
 function session(slot){
- const response=remote('POST','/api/behavior/session',JSON.stringify({reader_id:state.reader_id}),'behavior/session');
+ const response=requestWithRetry('POST','/api/behavior/session',JSON.stringify({reader_id:state.reader_id}),'behavior/session',state.reader_id);
  ensure(response.status===200&&json(response)?.reader_id===state.reader_id,'collection_session_ready');save(slot);
  if(__ENV.COLLECT_SIMULATOR_TOKEN)ensure(json(response)?.source==='simulator','simulator_session_required');
 }
 export function setup(){
  observer.initialize();
  const meta=local('/meta');
- const response=remote('GET','/api/behavior/status',null,'behavior/status');
+ const response=requestWithRetry('GET','/api/behavior/status',null,'behavior/status');
  ensure(response.status===200&&json(response)?.enabled===true,'collection_enabled_preflight');
  if(__ENV.COLLECT_SIMULATOR_TOKEN)ensure(json(response)?.source==='simulator','simulator_source_preflight');
- const categories=remote('POST','/api/v1/category',null,'category');
+ const categories=requestWithRetry('POST','/api/v1/category',null,'category');
  const list=json(categories)?.category_list;
  ensure(categories.status===200&&Array.isArray(list)&&input.groups.every(g=>interestCategories(g.reader).every(c=>list.includes(c))),'interest_categories_available');
  audit({kind:'run_config',run_id:meta.run_id,mode:'collect',selection:'interest',readers,groups:input.groups.length,interval_min_seconds:min,interval_max_seconds:max,view_policy:'synthetic-contiguous-5-v1',exposure_duration_ms:1000});
@@ -63,7 +86,7 @@ function deliver(slot,context,item){
  const unconfirmed=reason=>{if(!confirmed&&!reported){reported=true;observer.eventUnconfirmed();audit({...context,kind:'event_unconfirmed',event_id:event.event_id,reason});}};
  beforeAbort=unconfirmed;
  try{
- for(let attempt=0;attempt<3;attempt++){
+ for(let attempt=0;attempt<maxAttempts;attempt++){
   observer.eventAttempt(attempt);
   const response=remote('POST','/api/behavior/events',payload,'behavior/events');
   const body=json(response),status=ackState(response.status,body,event.event_id);
@@ -79,11 +102,10 @@ function deliver(slot,context,item){
    state.pending=null;state.cursor++;save(slot);return;
   }
   if(response.status===403&&body?.error==='SESSION_REQUIRED')session(slot);
-  else if(status==='fatal')break;
-  const retry=response.headers['Retry-After'];
-  const backoff=retry===undefined?0:(/^\d+$/.test(retry)?Number(retry):(Date.parse(retry)-Date.now())/1000);
-  if(Number.isFinite(backoff)&&backoff>30)break;
-  if(attempt<2)sleep(Math.max(2**attempt,Number.isFinite(backoff)?backoff:0));
+  else if(status==='fatal')ensure(false,'event_ack_verified');
+  const backoff=retryDelay(response,attempt);
+  if(attempt===maxAttempts-1||backoff>30)throw new VisitDeferred('behavior/events','event_ack_unconfirmed',backoff);
+  sleep(backoff);
  }
  ensure(false,'event_ack_verified');
  }finally{
@@ -92,29 +114,33 @@ function deliver(slot,context,item){
  }
 }
 function probe(context,group,phase){
- const response=remote('POST','/api/v1/news/feed','{"sort_by":"recommended"}','news/recommended');
+ const response=requestWithRetry('POST','/api/v1/news/feed','{"sort_by":"recommended"}','news/recommended',state.reader_id);
  const feed=json(response);
  const empty=feed?.collection_enabled===true&&(feed.reader_id===undefined||feed.reader_id===state.reader_id)&&typeof feed.request_id==='string'&&Number.isFinite(Date.parse(feed.served_at))&&Array.isArray(feed.items)&&feed.items.length===0;
  ensure(response.status===200&&(validFeed(feed,state.reader_id)||empty),'recommendation_response_verified');
  audit({...context,kind:'recommendation_snapshot',phase,served_at:feed.served_at,filter:{sort_by:'recommended'},...recommendationSnapshot(feed.items,interestCategories(group.reader),state.seen,10)});
 }
-export default function(data){
+function collectVisit(data){
  const slot=execution.vu.idInTest-1,group=input.groups[slot%input.groups.length];
  if(!state){
   state=local('/reader/'+slot);
   for(const [name,value] of Object.entries(state.cookies))http.cookieJar().set(base,name,value,{path:'/',secure:base.startsWith('https:')});
  }
  if(Date.now()<state.next_at){sleep(Math.min(30,(state.next_at-Date.now())/1000));return;}
- const issued=remote('POST','/api/v1/user/anonymous',null,'user/anonymous'),id=json(issued)?.reader_id;
+ // Only an already-bound cookie makes anonymous issuance safe to retry.
+ ensure(!state.identity_issuance_pending,'anonymous_issuance_requires_reconciliation');
+ ensure(!state.reader_id||Boolean(state.cookies.news_reader),'bound_reader_cookie_required');
+ if(!state.reader_id){state.identity_issuance_pending=true;save(slot);}
+ const issued=requestWithRetry('POST','/api/v1/user/anonymous',null,'user/anonymous',state.reader_id??undefined,state.reader_id&&state.cookies.news_reader?maxAttempts:1),id=json(issued)?.reader_id;
  ensure(issued.status===200&&typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id),'backend_reader_issued');
  ensure(state.reader_id===null||state.reader_id===id,'same_reader_after_resume');
- state.reader_id=id;save(slot);
+ state.reader_id=id;state.identity_issuance_pending=false;save(slot);
  const context={run_id:data.run_id,reader_slot:slot,vu:execution.vu.idInTest,reader_id:id,reader_key:group.reader.reader_key,persona:group.reader.origin_persona_id,visit:state.visits};
  audit({...context,kind:'reader_binding'});session(slot);
  if(recommendEvery&&!state.baseline_done){probe(context,group,state.visits===0&&state.clicks===0?'baseline':'first_observation');state.baseline_done=true;save(slot);}
  if(state.queue===null){
   const filter={category:interestCategories(group.reader)[0]};
-  const response=remote('POST','/api/v1/news/feed',JSON.stringify(filter),'news/feed'),feed=json(response);
+  const response=requestWithRetry('POST','/api/v1/news/feed',JSON.stringify(filter),'news/feed',id),feed=json(response);
   if(response.status!==200||!validFeed(feed,id))audit({...context,kind:'feed_validation_failed',http_status:response.status,collection_enabled:feed?.collection_enabled,item_count:Array.isArray(feed?.items)?feed.items.length:null,has_request_id:typeof feed?.request_id==='string',has_served_at:Number.isFinite(Date.parse(feed?.served_at)),reader_matches:feed?.reader_id===undefined||feed.reader_id===id});
   ensure(response.status===200&&validFeed(feed,id),'feed_and_served_ack_verified');
   audit({...context,kind:'feed',filter,served_at:feed.served_at,items:feed.items.map(i=>({article_id:i.article_id,impression_id:i.impression_id,position:i.position,category:i.category}))});
@@ -154,7 +180,17 @@ export default function(data){
   else {state.liked.push(item.article_id);state.pending=null;state.cursor++;save(slot);}
  }
  if(recommendEvery&&(state.visits+1)%recommendEvery===0)probe(context,group,'after_activity');
+ if(state.deferred_visit){audit({...context,kind:'visit_recovered',failures:state.deferred_visit.failures,route:state.deferred_visit.route});recoveredVisits.add(1);state.deferred_visit=null;}
  state.visits++;state.queue=null;state.cursor=0;state.next_at=nextVisitAt(Date.now(),min,max,Math.random(),Number(__ENV.COLLECT_NIGHT_MULTIPLIER));save(slot);
  audit({...context,kind:'visit_completed'});completed.add(1);
+}
+export default function(data){
+ try{collectVisit(data);}catch(error){
+  if(!(error instanceof VisitDeferred))throw error;
+  const slot=execution.vu.idInTest-1;
+  state.deferred_visit={route:error.route,reason:error.reason,failures:(state.deferred_visit?.failures??0)+1,at:Date.now()};
+  state.next_at=error.until+slot*1000;save(slot);deferredVisits.add(1);
+  audit({kind:'visit_deferred',run_id:data.run_id,reader_slot:slot,route:error.route,reason:error.reason,next_at:state.next_at,pending_event_id:state.pending?.event?.event_id??null});
+ }
 }
 export function handleSummary(data){return {[__ENV.SUMMARY_PATH]:JSON.stringify({mode:'collect',metrics_version:2,inference_verified:false,notes:'Built-in HTTP metrics include local checkpoints; remote_* metrics exclude them. elapsed_ms includes connection setup and waiting, not just HTTP transfer. Retries count actual additional sends within one delivery loop, not checkpoint replay across runs. Missing route samples mean not called, not zero latency. State summary is cumulative; audit/metrics cover this process only.',metrics:data.metrics},null,2)};}

@@ -94,7 +94,7 @@ export function openCollectionState({directory,lockDirectory=directory,key,finge
    }
   }
   const summary=()=>({run_id:meta.run_id,configured_readers:readers,resumed,readers:Array.from({length:readers},(_,slot)=>{
-   const r=get(slot);return {reader_slot:slot,reader_id:r.reader_id,visits:r.visits,clicks:r.clicks,likes:r.likes,exposures:r.exposures??0,next_at:r.next_at,pending:r.pending?.kind??null,inflight:r.queue!==null};
+   const r=get(slot);return {reader_slot:slot,reader_id:r.reader_id,visits:r.visits,clicks:r.clicks,likes:r.likes,exposures:r.exposures??0,next_at:r.next_at,pending:r.pending?.kind??null,inflight:r.queue!==null,deferred:r.deferred_visit??null};
   })});
   return {meta,resumed,get,save,summary,close};
  }catch(e){close();throw e;}

@@ -1,12 +1,12 @@
 # 수집기 계측
 
-수집 실행의 `-summary.json`은 `metrics_version: 2`를 기록합니다. 이 문서의 변경은 수집기 코드이며, 운영에 쓰려면 머지 커밋으로 이미지를 재빌드하고 Job digest를 교체해야 합니다. 재시도 횟수·대기 정책과 이벤트 계약은 바꾸지 않습니다.
+수집 실행의 `-summary.json`은 `metrics_version: 2`를 기록합니다. 운영에 쓰려면 변경 코드로 이미지를 재빌드하고 Job digest를 교체해야 합니다. 현재 요청 정책은 [최대 6회 시도와 독자별 보류](continuous-collection.md#요청-6회-시도와-독자별-방문-보류)를 따릅니다. 이벤트 ID·ACK 계약은 유지합니다.
 
 | 지표 | 의미 |
 | --- | --- |
 | `event_delivery_attempts` | 이벤트 HTTP 전송 시작 횟수. 첫 시도 포함 |
-| `event_delivery_retries` | 같은 delivery 루프에서 실제 시작한 두 번째·세 번째 전송 횟수 |
-| `events_unconfirmed` | ACK와 simulator 출처 검증을 완료하지 못한 이벤트 수. 세션 재발급 실패 포함 |
+| `event_delivery_retries` | 같은 delivery 루프에서 실제 시작한 두 번째부터 여섯 번째 전송 횟수 |
+| `events_unconfirmed` | ACK와 simulator 출처 검증을 완료하지 못한 delivery 묶음 수. 세션 재발급 실패 포함. 고유 이벤트 수가 아님 |
 | `remote_requests` | 외부 API 호출 횟수. 로컬 체크포인트 제외 |
 | `remote_http_failed` | 외부 호출 중 HTTP 상태가 200~299가 아닌 비율. 전송 예외도 실패 |
 | `remote_elapsed_ms` | 외부 HTTP 호출 시작~반환/예외까지의 전체 시간(ms). 연결 수립·대기 포함 |
@@ -23,6 +23,8 @@ Cloud Shell의 임시 준비 유지 프로세스는 24시간 운영 보장이 �
 
 ACK 검증 성공 후 체크포인트 저장이 실패한 경우에는 미확인 이벤트로 세지 않습니다. 체크포인트 오류와 pending 상태를 별도로 확인합니다.
 
+한 묶음의 6회 실패는 finally에서 unconfirmed를 한 번 기록한 뒤 pending/queue 그대로 보류 체크포인트를 저장합니다. 다음 묶음도 실패하면 같은 event_id가 다시 집계될 수 있습니다. 복구의 duplicate ACK는 해당 묶음에서 duplicate 한 번, cursor 증가와 pending 해제를 저장하며 이전 unconfirmed를 차감하지 않습니다. 따라서 두 지표의 합은 고유 이벤트 수가 아닙니다. 최종 미해결 수는 audit의 event_id별 ACK 대조와 pending으로 판단합니다. ACK 직후 체크포인트 전에 종료되면 duplicate 지표도 다음 실행에 다시 잡힐 수 있습니다.
+
 ## 실패 및 재실행 해석
 
 리다이렉트를 따라가지 않으므로 3xx도 `remote_http_failed`에서 실패로 셉니다. HTTP 2xx는 여전히 논리적 ACK 성공을 뜻하지 않습니다.
@@ -37,4 +39,4 @@ ACK 검증 성공 후 체크포인트 저장이 실패한 경우에는 미확인
 
 Node 회귀 테스트는 실제 delivery 로직에 HTTP·sleep·abort 대역을 주입합니다. 모듈 변환은 import/export 개수와 잔여 구문을 검사하여 지원하지 않는 구조 변경을 실패로 드러냅니다. 실제 네트워크, 대기 시간, 스케줄링, 강제 종료는 보장하지 않습니다.
 
-Docker에 `news-behavior-collector:local` 이미지가 준비된 환경에서 `node tests/integration/collector-abort.mjs`를 실행하면 실제 k6 abort 동작으로 출처 검증 실패·세션 재발급 실패·재시도 소진을 확인합니다. HTTP는 대역이고 컨테이너 네트워크도 차단합니다. 각 실행의 의도된 종료 코드 108과 미확인 카운터 1을 함께 검사합니다. 운영 수집 검증을 대신하지 않습니다.
+Docker에 `news-behavior-collector:local` 이미지가 준비된 환경에서 `node tests/integration/collector-abort.mjs`를 실행하면 실제 k6로 출처·세션 검증 실패의 종료 코드 108과 재시도 소진의 방문 보류를 확인합니다. 모두 미확인 이벤트를 1회 기록합니다. `node tests/integration/collector-retries.mjs`는 5회 실패 후 6회 성공과 6회 소진 뒤 다른 VU의 수집 지속을 확인합니다. HTTP는 대역이고 컨테이너 네트워크도 차단합니다. 운영 수집 검증을 대신하지 않습니다.
