@@ -48,23 +48,23 @@ test('delivery retry counts actual additional sends and preserves event ID; loca
  assert.equal(c.sent[0].body,c.sent[1].body);assert.equal(c.state.pending,null);
  assert.deepEqual(c.audit.filter(r=>r.kind==='event_delivery_attempt').map(r=>r.attempt),[1,2]);
 });
-test('three failed attempts retain pending event and count one unconfirmed event',()=>{
- const c=collector([retry,retry,retry]);
- assert.throws(()=>c.api.deliver(0,{},{}),/event_ack_verified/);
- assert.equal(c.sum('event_delivery_attempts'),3);assert.equal(c.sum('event_delivery_retries'),2);
+test('six failed attempts retain pending event and count one unconfirmed event',()=>{
+ const c=collector(Array(6).fill(retry));
+ assert.throws(()=>c.api.deliver(0,{},{}),/VISIT_DEFERRED/);
+ assert.equal(c.sum('event_delivery_attempts'),6);assert.equal(c.sum('event_delivery_retries'),5);
  assert.equal(c.sum('events_unconfirmed'),1);assert.equal(c.state.pending.event.event_id,'fixture-event');
 });
 test('fatal ACK and excessive Retry-After do not count an unsent retry',()=>{
  for(const r of [{status:400,headers:{},json:()=>({})},{...retry,headers:{'Retry-After':'31'}}]){
-  const c=collector([r]);assert.throws(()=>c.api.deliver(0,{},{}),/event_ack_verified/);
+  const c=collector([r]);assert.throws(()=>c.api.deliver(0,{},{}),/event_ack_verified|VISIT_DEFERRED/);
   assert.equal(c.sum('event_delivery_attempts'),1);assert.equal(c.sum('event_delivery_retries'),0);
  }
 });
 
 test('source validation and session renewal failures count unconfirmed once',()=>{
- for(const responses of [[accepted],[{status:403,headers:{},json:()=>({error:'SESSION_REQUIRED'})},{status:503,headers:{},json:()=>({})}]]){
+ for(const responses of [[accepted],[{status:403,headers:{},json:()=>({error:'SESSION_REQUIRED'})},...Array(6).fill(retry)]]){
   const c=collector(responses,{COLLECT_SIMULATOR_TOKEN:'fixture'});
-  assert.throws(()=>c.api.deliver(0,{},{}),/simulator_event_source_required|collection_session_ready/);
+  assert.throws(()=>c.api.deliver(0,{},{}),/simulator_event_source_required|VISIT_DEFERRED/);
   assert.equal(c.sum('events_unconfirmed'),1);
   assert.equal(c.state.pending.event.event_id,'fixture-event');
   assert.equal(c.audit.filter(r=>r.kind==='event_unconfirmed').length,1);

@@ -32,6 +32,7 @@ const nightMultiplier=integer(process.env.COLLECT_NIGHT_MULTIPLIER,3,1,24);
 const selection=process.env.COLLECT_SELECTION??'topics',sleepEnabled=process.env.COLLECT_SLEEP_ENABLED!=='0';
 if(!['topics','llm'].includes(selection)||selection==='llm'&&!personas)throw new Error('INVALID_COLLECTION_SELECTION');
 if(selection==='llm'&&!process.env.OPENROUTER_API_KEY?.trim())throw new Error('OPENROUTER_API_KEY_REQUIRED');
+const attempts=integer(process.env.COLLECT_HTTP_MAX_ATTEMPTS,6,1,6),deferSeconds=integer(process.env.COLLECT_RETRY_DEFER_SECONDS,300,local?1:60,86400);
 const keyText=process.env.COLLECT_STATE_KEY??(process.env.COLLECT_KEY_FILE?readFileSync(process.env.COLLECT_KEY_FILE,'utf8').trim():'');
 if(!/^[A-Za-z0-9+/]{43}=$/.test(keyText))throw new Error('BASE64_STATE_KEY_REQUIRED');
 if(!process.env.COLLECT_STATE_DIR)throw new Error('COLLECT_STATE_DIR_REQUIRED');
@@ -61,6 +62,7 @@ server.listen(0,'127.0.0.1');await once(server,'listening');
 const selectionEnv={COLLECT_SELECTION:selection,COLLECT_SLEEP_ENABLED:sleepEnabled?'1':'0'};
 const env={...collectionChildEnv(process.env),VUS:String(readers),DURATION_SECONDS:String(duration),COLLECT_MIN_INTERVAL_SECONDS:String(min),COLLECT_MAX_INTERVAL_SECONDS:String(max),COLLECT_NIGHT_MULTIPLIER:String(nightMultiplier),LIKE_EVERY:String(likeEvery),RECOMMEND_EVERY:String(recommendEvery),COLLECT_STATE_URL:`http://127.0.0.1:${server.address().port}`,COLLECT_STATE_TOKEN:token,SUMMARY_PATH:files.summary,K6_NO_USAGE_REPORT:'true',COLLECT_SIMULATOR_TOKEN:collectorToken};
 Object.assign(env,selectionEnv);
+Object.assign(env,{COLLECT_HTTP_MAX_ATTEMPTS:String(attempts),COLLECT_RETRY_DEFER_SECONDS:String(deferSeconds)});
 const child=spawn(process.env.K6_BIN||'k6',['run','--quiet','--log-format','raw','--console-output',files.audit,fileURLToPath(new URL('./collect.k6.js',import.meta.url))],{env,stdio:'inherit'});
 let finished=false;
 async function finish(code,signal){

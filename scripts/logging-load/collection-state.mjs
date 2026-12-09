@@ -96,7 +96,7 @@ export function openCollectionState({directory,lockDirectory=directory,key,finge
    }
   }
   const summary=()=>({run_id:meta.run_id,configured_readers:readers,resumed,readers:Array.from({length:readers},(_,slot)=>{
-   const r=get(slot);return {reader_slot:slot,reader_id:r.reader_id,...(r.persona_reader_key?{persona_reader_key:r.persona_reader_key}:{}),visits:r.visits,clicks:r.clicks,likes:r.likes,exposures:r.exposures??0,next_at:r.next_at,pending:r.pending?.kind??null,inflight:r.queue!==null};
+   const r=get(slot);return {reader_slot:slot,reader_id:r.reader_id,...(r.persona_reader_key?{persona_reader_key:r.persona_reader_key}:{}),visits:r.visits,clicks:r.clicks,likes:r.likes,exposures:r.exposures??0,next_at:r.next_at,pending:r.pending?.kind??null,inflight:r.queue!==null,deferred:r.deferred_visit??null};
   })});
   const auxiliaryName=name=>{if(!/^[a-z0-9-]{1,60}$/.test(name))throw new Error('INVALID_AUXILIARY_NAME');return `aux-${name}.enc`;};
   const readAux=name=>{const file=auxiliaryName(name);return existsSync(join(directory,file))?read(file):null;};

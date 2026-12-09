@@ -64,7 +64,7 @@ export function createBackendProxy({baseUrl,apiPrefix='api',origin,fetchImpl=fet
      console.warn(JSON.stringify({severity:'WARNING',event:'feed_collection_disabled',reason,elapsed_ms:Math.round(performance.now()-started)}));
     }
     if(enabled&&typeof enabled==='object')return reply(enabled.status,{error:enabled.error});
-    if(typeof enabled==='boolean'&&payload&&typeof payload==='object'&&!Array.isArray(payload))payload={...payload,collection_enabled:enabled};
+    if(typeof enabled==='boolean'&&payload&&typeof payload==='object'&&!Array.isArray(payload))payload={...payload,collection_enabled:enabled,collection_retryable:enabled===false&&reason==='SERVED_ACK_TIMEOUT'};
    }
    return reply(upstream.status,payload);
   }catch{return reply(503,{error:'BACKEND_UNAVAILABLE'});}

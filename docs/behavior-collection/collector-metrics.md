@@ -1,6 +1,6 @@
 # 수집기 계측
 
-수집 실행의 `-summary.json`은 `metrics_version: 2`를 기록합니다. 이 문서의 변경은 수집기 코드이며, 운영에 쓰려면 머지 커밋으로 이미지를 재빌드하고 Job digest를 교체해야 합니다. 재시도 횟수·대기 정책과 이벤트 계약은 바꾸지 않습니다.
+수집 실행의 `-summary.json`은 `metrics_version: 2`를 기록합니다. 운영에 쓰려면 변경 코드로 이미지를 재빌드하고 Job digest를 교체해야 합니다. 현재 요청 정책은 [최대 6회 시도와 독자별 보류](continuous-collection.md#요청-6회-시도와-독자별-방문-보류)를 따릅니다. 이벤트 ID·ACK 계약은 유지합니다.
 
 | 지표 | 의미 |
 | --- | --- |
@@ -37,4 +37,4 @@ ACK 검증 성공 후 체크포인트 저장이 실패한 경우에는 미확인
 
 Node 회귀 테스트는 실제 delivery 로직에 HTTP·sleep·abort 대역을 주입합니다. 모듈 변환은 import/export 개수와 잔여 구문을 검사하여 지원하지 않는 구조 변경을 실패로 드러냅니다. 실제 네트워크, 대기 시간, 스케줄링, 강제 종료는 보장하지 않습니다.
 
-Docker에 `news-behavior-collector:local` 이미지가 준비된 환경에서 `node tests/integration/collector-abort.mjs`를 실행하면 실제 k6 abort 동작으로 출처 검증 실패·세션 재발급 실패·재시도 소진을 확인합니다. HTTP는 대역이고 컨테이너 네트워크도 차단합니다. 각 실행의 의도된 종료 코드 108과 미확인 카운터 1을 함께 검사합니다. 운영 수집 검증을 대신하지 않습니다.
+Docker에 `news-behavior-collector:local` 이미지가 준비된 환경에서 `node tests/integration/collector-abort.mjs`를 실행하면 실제 k6로 출처·세션 검증 실패의 종료 코드 108과 재시도 소진의 방문 보류를 확인합니다. 모두 미확인 이벤트를 1회 기록합니다. `node tests/integration/collector-retries.mjs`는 5회 실패 후 6회 성공과 6회 소진 뒤 다른 VU의 수집 지속을 확인합니다. HTTP는 대역이고 컨테이너 네트워크도 차단합니다. 운영 수집 검증을 대신하지 않습니다.
