@@ -106,3 +106,27 @@ test('concurrent readers share a four-call limit and the same durable daily rese
  release.forEach(resolve=>resolve());await Promise.all(pending);await decide.drain();
  assert.equal(Object.values(ledger.days)[0].spent,0.0004);
 });
+
+test('daily budget deferral permits fresh candidates on the next KST day without a paid prior',async()=>{
+ const f=fixture();let clock=Date.parse('2026-12-09T12:00:00+09:00'),calls=0;
+ try{
+  f.state.writeAux('llm-ledger',{days:{'2026-12-09':{spent:2,reserved:0,calls:1}},slots:{}});
+  const decide=createCollectionLlm({...f,apiKey:'test',now:()=>clock,choose:async c=>{calls++;assert.equal(c.articles[0].article_id,'fresh');return {article_id:'fresh',usage:{cost_usd:0.0001}};}});
+  const deferred=await decide(0,f.payload);assert.equal(deferred.reason,'daily_budget');assert.equal(deferred.refresh_view,true);assert.equal(calls,0);
+  const articles=[{article_id:'fresh',title:'오늘 골프'}];f.state.save(0,{...f.state.get(0),decision_view:articles});clock=deferred.until;
+  assert.equal((await decide(0,{visit:0,articles})).article_id,'fresh');assert.equal(calls,1);
+ }finally{f.state.close();}
+});
+
+test('cost exceeding reservation halts further paid calls across restart',async()=>{
+ const f=fixture();let calls=0;
+ const choose=async()=>{calls++;return {article_id:'golf',usage:{cost_usd:3}};};
+ try{
+  const decide=createCollectionLlm({...f,apiKey:'test',choose});
+  assert.equal((await decide(0,f.payload)).reason,'cost_bound_exceeded');
+  assert.equal(f.state.readAux('llm-ledger').halted,true);
+  f.state.save(0,{...f.state.get(0),visits:1});f.state.close();f.state=openCollectionState(f.config);
+  const resumed=createCollectionLlm({...f,apiKey:'test',choose});
+  assert.equal((await resumed(0,{...f.payload,visit:1})).reason,'cost_bound_exceeded');assert.equal(calls,1);
+ }finally{f.state.close();}
+});
