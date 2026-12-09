@@ -49,13 +49,15 @@ main 변경 보호도 권장한다. 현재 조회 시 main 보호 및 ruleset이
 - PVC `behavior-collector-state`의 `/collection/nemotron-100-20261208/state`와 기존 키·simulator Secret을 사용한다. `COLLECT_REQUIRE_EXISTING=1`로 새 독자 생성이나 쿠키 초기화를 금지한다.
 - `nemotron-collector-8011a12` ConfigMap에서는 `personas.json`만 마운트한다. 이전 코드 파일은 사용하지 않는다. 입력 바이트 SHA-256이 기존 코호트와 다르면 실행을 거부한다.
 - LLM은 `behavior-collector-openrouter` Secret의 `api-key`를 사용한다. Secret 값은 GKE에만 두고 GitHub 변수·파일에 넣지 않는다.
-- `COLLECTOR_IMAGE`는 PR #83의 수면·LLM 기능과 기존 tini/flock 진입점이 포함된 검증 이미지의 Artifact Registry digest여야 한다. 태그·임의 레지스트리를 거부한다. 단순히 digest 형식이 맞는다고 기능 검증이 끝난 것은 아니다.
+- `COLLECTOR_IMAGE`는 PR #83의 수면·LLM 기능, PR #93의 요청 재시도 정책과 기존 tini/flock 진입점이 포함된 검증 이미지의 Artifact Registry digest여야 한다. 태그·임의 레지스트리를 거부한다. 단순히 digest 형식이 맞는다고 기능 검증이 끝난 것은 아니다.
+- 버튼은 `COLLECT_HTTP_MAX_ATTEMPTS=6`, `COLLECT_RETRY_DEFER_SECONDS=300`을 지정한다. 일시적 오류는 첫 요청 포함 최대 6회 시도하고 실패한 독자만 5분 이상 보류한다. 이벤트는 같은 ID로 재전송한다. 인증·독자 불일치 오류는 즉시 중단한다. Kubernetes `backoffLimit=0`은 유지한다. 이는 HTTP 재시도 횟수가 아니며, 치명적 오류로 종료된 Job을 자동 재실행하지 않기 위한 설정이다.
+- served ACK 타임아웃을 재시도하려면 PR #93의 `collection_retryable` 표시를 제공하는 게이트웨이를 먼저 배포한다. 저장 확인 없이 수집을 허용하지 않으며, 해당 표시가 없는 기존 게이트웨이에서는 수집 비활성 응답을 임의로 재시도하지 않는다.
 - 시작 전 기존 수동 Job을 포함해 같은 PVC를 사용하는 활성 Job과 종료 중 Pod를 확인한다. server dry-run 뒤 생성하며, 여러 실행 간 마지막 보호는 기존 파일시스템 flock이다. 겹친 외부 실행은 잠금 획득에 실패할 수 있으며 성공 실행으로 처리하지 않는다.
 - 중지는 버튼이 생성한 정확한 Job에 `suspend=true`만 적용한다. PVC·Secret·보고서·완료 Job을 삭제하지 않는다. Pod 종료 확인 후 새 실행을 시작한다. 처리 중 이벤트는 기존 수집기의 복구 규칙을 따른다.
 
 ## 활성화 순서
 
-1. PR #83의 검증된 이미지 게시, 기존 100명 상태와 현재 운영 클러스터·Secret·ConfigMap 확인.
+1. PR #93 게이트웨이 배포와 #83+#93 수집기 검증 이미지 게시, 기존 100명 상태와 현재 운영 클러스터·Secret·ConfigMap 확인.
 2. infra에서 전용 WIF provider를 계약 파일의 조건 그대로 배포하고 단일 principal의 서비스 계정 impersonation 및 대상 배스천 접근을 확인.
 3. GitHub `collector-production` 환경에 `COLLECTOR_CLUSTER`, `COLLECTOR_IMAGE` 설정. 기존 변수는 `COLLECTOR_SERVICE_ACCOUNT`, `COLLECTOR_WORKLOAD_IDENTITY_PROVIDER`, `COLLECTOR_ENABLED`.
 4. 팀원 2명 승인 후 버튼 PR을 main에 squash merge. 전용 인증 조건과 접근 검증이 끝난 뒤에만 `COLLECTOR_ENABLED=true`로 전환.

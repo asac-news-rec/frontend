@@ -60,6 +60,7 @@ def job_manifest(request):
         'COLLECT_SIMULATOR_TOKEN_FILE': '/var/run/collector-auth/token',
         'COLLECT_REQUIRE_EXISTING': '1', 'COLLECT_VERIFY_AFTER': '0',
         'COLLECT_SLEEP_ENABLED': '1', 'COLLECT_SELECTION': request['selection'],
+        'COLLECT_HTTP_MAX_ATTEMPTS': '6', 'COLLECT_RETRY_DEFER_SECONDS': '300',
         'COLLECT_LLM_DAILY_BUDGET_USD': request['daily_budget_usd'],
         'OPENROUTER_MODEL': 'deepseek/deepseek-v4.1-flash-1017',
     }

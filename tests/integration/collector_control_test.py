@@ -29,6 +29,8 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(env['COLLECT_STATE_DIR'], '/collection/nemotron-100-20261208/state')
         self.assertEqual(env['COLLECT_REQUIRE_EXISTING'], '1')
         self.assertEqual(env['COLLECT_SLEEP_ENABLED'], '1')
+        self.assertEqual(env['COLLECT_HTTP_MAX_ATTEMPTS'], '6')
+        self.assertEqual(env['COLLECT_RETRY_DEFER_SECONDS'], '300')
         self.assertEqual(env['VUS'], '100')
         self.assertEqual(env['COLLECT_VERIFY_AFTER'], '0')
         self.assertEqual(m['spec']['backoffLimit'], 0)
