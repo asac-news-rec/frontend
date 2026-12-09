@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import sys
 import unittest
+from unittest.mock import patch
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts' / 'collector-control'))
@@ -20,6 +22,28 @@ def request(operation='start'):
 
 
 class ControlTests(unittest.TestCase):
+    def test_uncertain_start_reports_expected_job_without_raw_output(self):
+        cases = [subprocess.TimeoutExpired('gcloud', 450), subprocess.CompletedProcess([], 0, 'noise secret-cookie', '')]
+        for result in cases:
+            with patch.object(dispatch, 'configuration', return_value=request()), patch.object(dispatch.sys, 'argv', ['dispatch.py']), \
+                    patch.object(dispatch.subprocess, 'run', **({'side_effect': result} if isinstance(result, Exception) else {'return_value': result})), \
+                    patch.object(dispatch, 'publish') as publish:
+                with self.assertRaisesRegex(RuntimeError, 'REMOTE_RESULT_UNKNOWN'): dispatch.main()
+                report = publish.call_args.args[0]
+                self.assertEqual(report['job'], 'nemotron-button-42')
+                self.assertEqual(report['status'], 'submission_unknown')
+                self.assertNotIn('secret-cookie', json.dumps(report))
+
+    def test_status_includes_manual_suspended_job_and_terminating_state_pod(self):
+        job = remote.job_manifest(request()); job['metadata']['labels'] = {}; job['spec']['suspend'] = True
+        pod = {'metadata': {'name': 'manual-pod', 'deletionTimestamp': 'now'}, 'spec': job['spec']['template']['spec'], 'status': {'phase': 'Succeeded'}}
+        result = remote.control(request('status'), lambda args: {'items': [job] if args[1] == 'jobs' else [pod]})
+        self.assertTrue(result['other_state_jobs'][0]['suspended'])
+        self.assertEqual(result['state_pods'][0]['name'], 'manual-pod')
+        self.assertTrue(result['state_pods'][0]['blocks_start'])
+        with self.assertRaisesRegex(ValueError, 'POD_STILL_PRESENT'):
+            remote.control(request(), lambda args: {'items': [job] if args[1] == 'jobs' else [pod]})
+
     def test_manifest_preserves_identity_paths_and_entrypoint(self):
         m = remote.job_manifest(request())
         c = m['spec']['template']['spec']['containers'][0]

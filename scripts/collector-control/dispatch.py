@@ -23,6 +23,13 @@ def configuration(env):
     return validate(request)
 
 
+def publish(report):
+    print(json.dumps(report, ensure_ascii=False))
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:
+            output.write('### 수집 작업 결과\n\n```json\n' + json.dumps(report, ensure_ascii=False, indent=2) + '\n```\n')
+
+
 def main():
     request = configuration(os.environ)
     if '--validate' in sys.argv:
@@ -30,8 +37,17 @@ def main():
         return
     encoded = base64.b64encode(json.dumps(request).encode()).decode()
     source = "import base64,json\nCONTROL_REQUEST=json.loads(base64.b64decode('" + encoded + "'))\n" + Path(__file__).with_name('remote.py').read_text(encoding='utf-8')
-    result = subprocess.run(['gcloud', 'compute', 'ssh', 'news-rec-bastion', '--zone', ZONE, '--project', PROJECT,
-        '--tunnel-through-iap', '--quiet', '--command', 'python3 -'], input=source, text=True, capture_output=True, timeout=450)
+    try:
+        result = subprocess.run(['gcloud', 'compute', 'ssh', 'news-rec-bastion', '--zone', ZONE, '--project', PROJECT,
+            '--tunnel-through-iap', '--quiet', '--command', 'python3 -'], input=source, text=True, capture_output=True, timeout=450)
+        report = json.loads(result.stdout.strip())
+        if not isinstance(report, dict):
+            raise ValueError('INVALID_REMOTE_REPORT')
+    except (subprocess.TimeoutExpired, ValueError):
+        if request['operation'] == 'start':
+            publish({'operation': 'start', 'job': 'nemotron-button-' + request['run_id'], 'status': 'submission_unknown',
+                'note': 'Run status and verify this Job and all state_pods before another start. SSH termination does not roll back remote work.'})
+        raise RuntimeError('REMOTE_RESULT_UNKNOWN') from None
     if result.returncode:
         try:
             code = json.loads(result.stdout.strip()).get('error', '')
@@ -39,11 +55,7 @@ def main():
             code = ''
         raise RuntimeError(code if re.fullmatch(r'[A-Z_]{1,80}', code) else 'REMOTE_CONTROL_FAILED')
     # Publish only the controller's sanitized JSON, never kubectl output or raw logs.
-    report = json.loads(result.stdout.strip())
-    print(json.dumps(report, ensure_ascii=False))
-    if os.environ.get('GITHUB_STEP_SUMMARY'):
-        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:
-            output.write('### 수집 작업 결과\n\n```json\n' + json.dumps(report, ensure_ascii=False, indent=2) + '\n```\n')
+    publish(report)
 
 
 if __name__ == '__main__':

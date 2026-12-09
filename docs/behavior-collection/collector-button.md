@@ -41,7 +41,7 @@ principal://iam.googleapis.com/projects/981523912705/locations/global/workloadId
 
 IAP로 기존 `news-rec-bastion`에 접속해 고정 Python 제어기를 실행한다. infra는 이 계정의 대상 VM IAP 터널·OS Login·필요한 VM 조회 및 부착 서비스 계정 사용 권한을 검토해야 한다. Owner/Editor·프로젝트 전체 GKE 관리자 권한을 편의상 부여하지 않는다. 원격 kubectl은 배스천에서 사용할 인증 주체/RBAC를 따른다. 이 SSH 경로가 허용하는 원격 셸 권한도 infra 검토 범위다.
 
-main 변경 보호도 권장한다. 현재 조회 시 main 보호 및 ruleset이 없었으므로, 워크플로 파일의 계정 검사만으로 접근 통제가 완성됐다고 주장하지 않는다. WIF 리소스/권한과 원격 인증이 검증되기 전에는 환경을 활성화하지 않는다.
+활성화 전에 main 변경 보호와 워크플로 변경 리뷰를 적용·검증한다. 현재 조회 시 main 보호 및 ruleset이 없었으므로, 워크플로 파일의 계정 검사만으로 접근 통제가 완성됐다고 주장하지 않는다. WIF 리소스/권한과 원격 인증이 검증되기 전에는 환경을 활성화하지 않는다.
 
 ## 운영 자원과 중복 방지
 
@@ -56,6 +56,15 @@ main 변경 보호도 권장한다. 현재 조회 시 main 보호 및 ruleset이
 - 중지는 버튼이 생성한 정확한 Job에 `suspend=true`만 적용한다. PVC·Secret·보고서·완료 Job을 삭제하지 않는다. Pod 종료 확인 후 새 실행을 시작한다. 처리 중 이벤트는 기존 수집기의 복구 규칙을 따른다.
 
 ## 활성화 순서
+
+### 응답 유실·중지·동시 실행 해석
+
+- `start`의 SSH 타임아웃이나 JSON 파싱 실패는 `submission_unknown`과 예상 Job 이름을 Summary에 남긴다. 실패 표시가 서버의 미제출을 뜻하지 않는다. 로컬 `subprocess.run` 타임아웃은 gcloud 프로세스를 종료하지만 원격 Python/SSH 자손과 이미 제출한 Kubernetes 요청의 취소를 보장하지 않는다. 원격 프로세스 생존 여부는 실제 IAP 환경에서 검증하지 않았으며, 계속 실행될 가능성을 전제로 한다. `status`에서 해당 이름, `other_state_jobs`, `state_pods`를 확인한다. 한 번의 조회에서 없다는 사실도 늦은 제출 가능성을 배제하지 못하므로 원격 실행 종료를 확인하기 전에는 재제출하지 않는다.
+- 새 `start`는 활성 PVC Job/Pod가 있으면 거부한다. 같은 run ID의 동일 이름은 Kubernetes create의 AlreadyExists로 막힌다. 서로 다른 run ID가 경합하면 사전 조회만으로 원자성을 보장하지 못하고 PVC의 비차단 `flock`이 마지막 보호다. 잠금에 진 실행은 종료 코드 75로 실패하며 상태·쿠키를 열지 않는다. 이 보호는 동일 잠금 파일과 잠금을 지원하는 파일시스템을 사용하는 승인 이미지가 전제다.
+- suspend된 옛 Job은 남아 있고 새 start를 막지 않는다. 관리자가 이를 unsuspend하면 새 Job과 경쟁할 수 있다. 어느 쪽이 실행될지는 보장하지 않지만 flock 소유자 하나만 기존 100명의 쿠키·pending/event ID를 이어 쓴다. 옛 Job은 재개하지 말고 새 버튼 실행을 사용한다. 코호트 경로·ConfigMap·SHA는 의도적으로 고정했으며 변경하려면 코드 리뷰와 상태 마이그레이션 검증이 필요하다.
+- `stop_requested`는 suspend 패치 접수다. 완료 확인은 `status`에서 대상 Job의 suspended와 해당 Pod 소멸, 전체 `state_pods`의 종료 중/시작 차단 여부를 함께 본다. `active=0`만으로 확인하지 않는다. 60초 종료 유예를 넘으면 강제 종료될 수 있고, 전송 전 저장된 pending을 같은 ID로 복구한다. 종료 시 마지막 로그/ACK 기록까지 보장하지 않는다.
+- suspended Job은 Complete/Failed 조건이 없으면 `terminal=false`로 남는다. suspend 시 실행 중 Pod는 종료되고 Job의 deadline 타이머는 정지하며 재개 시 시작 시각이 리셋된다. 자세한 의미는 [Kubernetes Job 문서](https://kubernetes.io/docs/concepts/workloads/controllers/job/#suspending-a-job)를 따른다.
+- Actions concurrency는 기본 대기 실행 하나만 유지하므로 나중에 누른 start/status가 대기 중 stop을 대체할 수 있다. 버튼을 연달아 누르지 말고 stop의 실제 실행과 Pod 종료를 확인한다. 취소된 stop은 다시 제출해야 한다. `cancel-in-progress: false`는 실행 중 제어 작업만 보호하며 GKE Job을 취소하지 않는다. [GitHub 동시성 문서](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)를 참고한다.
 
 1. PR #93 게이트웨이 배포와 #83+#93 수집기 검증 이미지 게시, 기존 100명 상태와 현재 운영 클러스터·Secret·ConfigMap 확인.
 2. infra에서 전용 WIF provider를 계약 파일의 조건 그대로 배포하고 단일 principal의 서비스 계정 impersonation 및 대상 배스천 접근을 확인.

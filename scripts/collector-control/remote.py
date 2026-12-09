@@ -44,6 +44,14 @@ def uses_state(job):
     return any(v.get('persistentVolumeClaim', {}).get('claimName') == PVC for v in job.get('spec', {}).get('template', {}).get('spec', {}).get('volumes', []))
 
 
+def state_pod(pod):
+    return any(v.get('persistentVolumeClaim', {}).get('claimName') == PVC for v in pod.get('spec', {}).get('volumes', []))
+
+
+def blocking_pod(pod):
+    return bool(pod.get('metadata', {}).get('deletionTimestamp')) or pod.get('status', {}).get('phase') not in ('Succeeded', 'Failed')
+
+
 def job_manifest(request):
     validate(request)
     seconds = int(request['hours']) * 3600
@@ -97,7 +105,10 @@ def control(request, kube):
             'suspended': j['spec'].get('suspend', False), 'terminal': terminal(j)} for j in managed],
             'pods': [{'name': p['metadata']['name'], 'phase': p.get('status', {}).get('phase', 'Unknown'), 'terminating': bool(p.get('metadata', {}).get('deletionTimestamp'))}
                 for p in pods if p.get('metadata', {}).get('labels', {}).get(LABEL) == 'true'],
-            'other_state_jobs': [j['metadata']['name'] for j in jobs if uses_state(j) and not terminal(j) and j not in managed and not j['spec'].get('suspend', False)]}
+            'state_pods': [{'name': p['metadata']['name'], 'phase': p.get('status', {}).get('phase', 'Unknown'),
+                'terminating': bool(p.get('metadata', {}).get('deletionTimestamp')), 'blocks_start': blocking_pod(p)} for p in pods if state_pod(p)],
+            'other_state_jobs': [{'name': j['metadata']['name'], 'suspended': j['spec'].get('suspend', False), 'terminal': terminal(j)}
+                for j in jobs if uses_state(j) and j not in managed]}
     if request['operation'] == 'stop':
         target = next((j for j in managed if j['metadata']['name'] == request['job_name']), None)
         if target is None:
@@ -110,7 +121,7 @@ def control(request, kube):
         raise ValueError('COLLECTOR_ALREADY_ACTIVE')
     pods = kube(['get', 'pods', '-o', 'json'])['items']
     for pod in pods:
-        if any(v.get('persistentVolumeClaim', {}).get('claimName') == PVC for v in pod.get('spec', {}).get('volumes', [])) and pod.get('status', {}).get('phase') not in ('Succeeded', 'Failed'):
+        if state_pod(pod) and blocking_pod(pod):
             raise ValueError('STATE_VOLUME_POD_STILL_PRESENT')
     source = kube(['get', 'configmap', INPUT_MAP, '-o', 'json'])
     if hashlib.sha256(source.get('data', {}).get('personas.json', '').encode()).hexdigest() != INPUT_SHA:
