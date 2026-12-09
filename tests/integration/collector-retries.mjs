@@ -9,7 +9,7 @@ import {check} from 'k6';
 import {Counter,Trend,Rate} from 'k6/metrics';
 import {createCollectionObserver} from '/app/scripts/logging-load/collection-observability.mjs';
 import {validFeed,ackState} from '/app/scripts/logging-load/model.mjs';
-const origin=v=>v,open=()=> '{}',sleep=()=>{},nextVisitAt=t=>t+10000;
+const origin=v=>v,open=()=> '{}',sleep=()=>{},nextVisitAt=t=>t+10000,isNemotron=()=>false;
 const dataset=()=>({groups:[{reader:{reader_key:'fixture',origin_persona_id:'fixture'},sessions:[{clicks:[]}]}]});
 const interestCategories=()=>['sports'],interestClicks=()=>({eligible:1,selected:[],requested:0,shortfall:0}),viewedArticles=()=>[];
 const id=()=> '00000000-0000-7000-8000-00000000000'+execution.vu.idInTest;

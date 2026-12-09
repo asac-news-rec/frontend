@@ -3,7 +3,7 @@ import {writeFileSync} from 'node:fs';
 // Never inherit arbitrary credentials, proxy settings, NODE_OPTIONS or K6_*.
 export function collectionChildEnv(parent){
  const runtime=new Set(['path','systemroot','windir','temp','tmp','tmpdir']);
- const inputs=new Set(['BASE_URL','ALLOW_REMOTE_LOAD','PATTERNS','MAPPING']);
+ const inputs=new Set(['BASE_URL','ALLOW_REMOTE_LOAD','PATTERNS','MAPPING','PERSONAS']);
  return Object.fromEntries(Object.entries(parent).filter(([key,value])=>value!==undefined&&(runtime.has(key.toLowerCase())||inputs.has(key))));
 }
 

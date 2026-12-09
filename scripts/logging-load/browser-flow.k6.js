@@ -129,7 +129,7 @@ export default function(data){
  auditRow({...context,kind:'reader_binding'});
  session();
  if(recommendEvery&&visit===0)probeRecommendation(context,group,'baseline');
- const filter=selection==='interest'?{category:interestCategories(group.reader)[visit%interestCategories(group.reader).length]}:{};
+ const filter={sort_by:'recommended'};
  const feedResponse=http.post(base+'/api/v1/news/feed',JSON.stringify(filter),params('news/feed'));
  const feed=body(feedResponse);
  ensure(feedResponse.status===200&&validFeed(feed,readerId),'feed_and_served_ack_verified');

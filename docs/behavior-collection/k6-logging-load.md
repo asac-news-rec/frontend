@@ -16,7 +16,7 @@
 1. GET `/api/behavior/status`: enabled=true 확인. 꺼져 있으면 실행 중단.
 2. POST `/api/v1/user/anonymous`: 각 VU의 쿠키 저장소로 UUID7 독자 발급.
 3. POST `/api/behavior/session`: 발급받은 reader_id와 서버 서명 쿠키로 수집 세션 생성.
-4. POST `/api/v1/news/feed`: 실제 제공 기사·impression_id 수신.
+4. POST `/api/v1/news/feed`에 `{"sort_by":"recommended"}` 전송: 실제 추천 기사·impression_id 수신. 모든 선택 모드에서 category/subcategory 필터는 보내지 않습니다.
 5. `collection_enabled=true` 확인 후 POST `/api/behavior/events`: article_open 전송.
 
 모든 요청은 화면 서버 origin을 사용합니다. Origin 헤더를 보내고 리다이렉트를 따라가지 않습니다.
@@ -54,13 +54,13 @@ ACK는 DB 커밋에 대한 서버 응답입니다. 독립적인 PostgreSQL 행 �
 
 - `SELECTION=interest`: 기존 5개 AI 페르소나를 실제 카테고리에 명시적으로 연결합니다.
   테크·과학/스포츠/문화/사회, 생활형은 건강으로 좁힙니다. 제목을 LLM이 해석하는 방식이 아닙니다.
-  화면과 같은 category 필터로 피드를 요청하고 실제 응답의 category가 맞는 기사만 클릭합니다.
+  카테고리 제한 없는 추천 피드를 요청하고, 받은 후보 중 실제 응답의 category가 관심사와 맞는 기사만 클릭합니다.
   기존 세션별 클릭 수(0건 포함)를 유지하되, ACK를 받은 클릭 이력에서 덜 읽은 기사를 우선하며
   매 4번째 방문은 이미 읽은 기사를 우선합니다. 일치 기사가 부족하면 shortfall을 기록하고
   관계없는 기사로 대체하지 않습니다. 적합 기사가 하나도 없으면 적재를 중단합니다.
   smoke/load 모두 지원하며 VUS는 페르소나 수의 배수, MAX_VUS=VUS, AUDIT=1을 요구합니다.
   한 VU가 한 독자를 유지하고 실제 발급 독자가 VUS와 같아야 통과합니다.
-  category 필터로 후보를 제한한 실험이므로 개인화 추천 모델의 효과를 입증하지 않습니다.
+  클릭은 명시적 관심사 규칙으로 선택하므로 이 실험만으로 개인화 추천 모델의 효과를 입증하지 않습니다.
 - `SELECTION=rank`(기본): 원본 패턴의 클릭 횟수·클릭 위치를 현재 피드에 적용합니다.
   예를 들어 논리 목록의 세 번째 기사 클릭은 현재 피드의 세 번째 기사를 클릭합니다.
   같은 독자의 반복 방문·기사 겹침은 가능하지만 **원본 기사 의미나 관심사 선호는 재현하지 않습니다.**
