@@ -2,3 +2,4 @@
 !scripts/
 !scripts/logging-load/
 !scripts/logging-load/**
+!scripts/llm-reader-selection.mjs

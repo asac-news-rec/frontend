@@ -1,3 +1,4 @@
+import {nemotronDataset,isNemotron,topicSnapshot} from './nemotron-input.mjs';
 import {readFileSync,writeFileSync,existsSync} from 'node:fs';
 import {createDecipheriv} from 'node:crypto';
 import {resolve,join} from 'node:path';
@@ -40,8 +41,8 @@ export async function verifyCollection(env=process.env){
  const decipher=createDecipheriv('aes-256-gcm',key,Buffer.from(sealed.nonce,'base64'));
  decipher.setAuthTag(Buffer.from(sealed.tag,'base64'));
  const meta=JSON.parse(Buffer.concat([decipher.update(Buffer.from(sealed.ciphertext,'base64')),decipher.final()]).toString());
- const state=openCollectionState({directory,lockDirectory:env.COLLECT_LOCK_DIR,key,fingerprint:meta.fingerprint,readers:meta.readers,initialSpreadMs:0});
- const mapping=JSON.parse(readFileSync(env.MAPPING,'utf8'));
+ const mapping=env.PERSONAS?{readers:nemotronDataset(JSON.parse(readFileSync(env.PERSONAS,'utf8'))).groups.map(g=>g.reader)}:JSON.parse(readFileSync(env.MAPPING,'utf8'));
+ const state=openCollectionState({directory,lockDirectory:env.COLLECT_LOCK_DIR,key,fingerprint:meta.fingerprint,readers:meta.readers,initialSpreadMs:0,resumeSpreadMs:0});
  const bindings=new Map(rows.filter(r=>r.kind==='reader_binding').map(r=>[r.reader_slot,r]));
  const controls=new Map();
  async function post(path,cookies,body){
@@ -57,10 +58,11 @@ export async function verifyCollection(env=process.env){
  }
  async function recommended(cookies,id){
   const session=await post('/api/behavior/session',cookies,{reader_id:id});
+  if(collectorToken&&session.source!=='simulator')throw new Error('SIMULATOR_SOURCE_REQUIRED');
   if(session.reader_id!==id)throw new Error('SESSION_ID_MISMATCH');
   const feed=await post('/api/v1/news/feed',cookies,{sort_by:'recommended'});
   if(!Array.isArray(feed.items)||feed.collection_enabled!==true||!feed.request_id||(feed.reader_id!==undefined&&feed.reader_id!==id))throw new Error('INVALID_RECOMMENDATION');
-  return {reader_id:id,request_id:feed.request_id,served_at:feed.served_at,items:feed.items.slice(0,10).map(i=>({article_id:i.article_id,category:i.category,position:i.position,score:i.score,model_version:i.model_version}))};
+  return {reader_id:id,request_id:feed.request_id,served_at:feed.served_at,items:feed.items.slice(0,10).map(i=>({article_id:i.article_id,category:i.category,position:i.position,title:i.title,summary:i.summary,score:i.score,model_version:i.model_version,features_as_of:i.features_as_of}))};
  }
  try{
   for(const r of summary.readers){
@@ -75,18 +77,26 @@ export async function verifyCollection(env=process.env){
     const binding=bindings.get(r.reader_slot);
     if(!binding)throw new Error('MISSING_RUN_BINDING');
     const profile=mapping.readers.find(p=>p.reader_key===binding.reader_key),categories=interestCategories(profile);
+    if(isNemotron(profile)&&saved.persona_reader_key!==profile.reader_key)throw new Error('PERSONA_READER_MISMATCH');
     const active=await recommended(cookies,r.reader_id);
-    // One fresh, non-clicking control per persona; descriptive comparison, not significance testing.
-    if(!controls.has(binding.persona)){
+    // Fresh non-clicking control per legacy persona, or one shared control for Nemotron.
+    const controlKey=isNemotron(profile)?'nemotron-control':binding.persona;
+    if(!controls.has(controlKey)){
      const fresh={};const issuedControl=await post('/api/v1/user/anonymous',fresh);
      if(!issuedControl.reader_id)throw new Error('CONTROL_ID_MISSING');
-     controls.set(binding.persona,await recommended(fresh,issuedControl.reader_id));
+     controls.set(controlKey,await recommended(fresh,issuedControl.reader_id));
     }
-    const control=controls.get(binding.persona),ratio=items=>items.length?items.filter(i=>categories.includes(i.category)).length/items.length:null;
+    const control=controls.get(controlKey),ratio=items=>categories.length&&items.length?items.filter(i=>categories.includes(i.category)).length/items.length:null;
     report.comparisons.push({reader_slot:r.reader_slot,persona:binding.persona,active,control,
      active_interest_ratio:ratio(active.items),control_interest_ratio:ratio(control.items),
-     overlap:active.items.filter(i=>control.items.some(j=>j.article_id===i.article_id)).length});
-   }catch(error){check.error=/^(HTTP_\d+|SESSION_ID_MISMATCH|INVALID_RECOMMENDATION|READER_ID_CHANGED|MISSING_RUN_BINDING|CONTROL_ID_MISSING)$/.test(error.message)?error.message:'REQUEST_OR_VALIDATION_FAILED';}
+     overlap:active.items.filter(i=>control.items.some(j=>j.article_id===i.article_id)).length,
+     before:rows.find(row=>row.kind==='recommendation_snapshot'&&row.reader_id===r.reader_id&&['baseline','before_activity','first_observation'].includes(row.phase))??null,
+     active_topics:topicSnapshot(profile,active.items),control_topics:topicSnapshot(profile,control.items)});
+   }catch(error){check.error=/^(HTTP_\d+|SESSION_ID_MISMATCH|INVALID_RECOMMENDATION|READER_ID_CHANGED|MISSING_RUN_BINDING|CONTROL_ID_MISSING|SIMULATOR_SOURCE_REQUIRED|PERSONA_READER_MISMATCH)$/.test(error.message)?error.message:'REQUEST_OR_VALIDATION_FAILED';}
+   if(check.same_reader){
+    const kept=Object.fromEntries(Object.entries(cookies).filter(([name])=>['news_reader','news_behavior_reader','news_behavior'].includes(name)));
+    state.save(r.reader_slot,{...saved,cookies:kept});
+   }
    write();
    await new Promise(resolve=>setTimeout(resolve,500));
   }

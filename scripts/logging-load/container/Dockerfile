@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends tini util-linux
 COPY --from=k6 /usr/bin/k6 /usr/local/bin/k6
 WORKDIR /app
 COPY scripts/logging-load/ /app/scripts/logging-load/
+COPY scripts/llm-reader-selection.mjs /app/scripts/llm-reader-selection.mjs
 RUN chmod 0555 /app/scripts/logging-load/container/entrypoint.sh
 ENV K6_NO_USAGE_REPORT=true K6_BIN=/usr/local/bin/k6
 USER 1000:1000

@@ -76,6 +76,8 @@ export function openCollectionState({directory,lockDirectory=directory,key,finge
    const old=get(slot);
    if(value.revision!==old.revision)throw new Error('STATE_REVISION_CONFLICT');
    if(old.reader_id&&value.reader_id!==old.reader_id)throw new Error('READER_ID_CHANGED');
+   if(old.persona_reader_key&&value.persona_reader_key!==old.persona_reader_key)throw new Error('PERSONA_READER_CHANGED');
+   if(old.sleep_profile&&['version','timezone','bedtime_minute','duration_minutes'].some(k=>value.sleep_profile?.[k]!==old.sleep_profile[k]))throw new Error('SLEEP_PROFILE_CHANGED');
    if(!Number.isSafeInteger(value.exposures??0)||(value.exposures??0)<(old.exposures??0))throw new Error('INVALID_EXPOSURE_COUNT');
    if(!Number.isFinite(value.next_at)||!Number.isSafeInteger(value.visits)||value.visits<old.visits||!value.cookies||typeof value.cookies!=='object'||!Array.isArray(value.liked)||!value.seen||!Number.isSafeInteger(value.clicks)||value.clicks<old.clicks||!Number.isSafeInteger(value.likes)||value.likes<old.likes||!Number.isSafeInteger(value.cursor)||value.cursor<0||(value.queue!==null&&!Array.isArray(value.queue)))throw new Error('INVALID_STATE');
    const next={...value,revision:old.revision+1};
@@ -94,30 +96,36 @@ export function openCollectionState({directory,lockDirectory=directory,key,finge
    }
   }
   const summary=()=>({run_id:meta.run_id,configured_readers:readers,resumed,readers:Array.from({length:readers},(_,slot)=>{
-   const r=get(slot);return {reader_slot:slot,reader_id:r.reader_id,visits:r.visits,clicks:r.clicks,likes:r.likes,exposures:r.exposures??0,next_at:r.next_at,pending:r.pending?.kind??null,inflight:r.queue!==null,deferred:r.deferred_visit??null};
+   const r=get(slot);return {reader_slot:slot,reader_id:r.reader_id,...(r.persona_reader_key?{persona_reader_key:r.persona_reader_key}:{}),visits:r.visits,clicks:r.clicks,likes:r.likes,exposures:r.exposures??0,next_at:r.next_at,pending:r.pending?.kind??null,inflight:r.queue!==null,deferred:r.deferred_visit??null};
   })});
-  return {meta,resumed,get,save,summary,close};
+  const auxiliaryName=name=>{if(!/^[a-z0-9-]{1,60}$/.test(name))throw new Error('INVALID_AUXILIARY_NAME');return `aux-${name}.enc`;};
+  const readAux=name=>{const file=auxiliaryName(name);return existsSync(join(directory,file))?read(file):null;};
+  const writeAux=(name,value)=>write(auxiliaryName(name),value);
+  return {meta,resumed,get,save,summary,close,readAux,writeAux};
  }catch(e){close();throw e;}
 }
 
-export function collectionStateServer(state,token){
+export function collectionStateServer(state,token,decide){
  return createServer(async(req,res)=>{
   const reply=(status,value)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
   const auth=req.headers.authorization,expected='Bearer '+token;
   if(typeof auth!=='string'||Buffer.byteLength(auth)!==Buffer.byteLength(expected)||!timingSafeEqual(Buffer.from(auth),Buffer.from(expected))||req.headers.origin)return reply(403,{error:'FORBIDDEN'});
   try{
    if(req.method==='GET'&&req.url==='/meta')return reply(200,state.meta);
-   const match=/^\/reader\/(\d+)$/.exec(req.url||'');
+   const decisionMatch=/^\/decision\/(\d+)$/.exec(req.url||'');
+   const match=decisionMatch??/^\/reader\/(\d+)$/.exec(req.url||'');
    if(!match)return reply(404,{error:'NOT_FOUND'});
    const slot=Number(match[1]);
-   if(req.method==='GET')return reply(200,state.get(slot));
+   if(req.method==='GET'&&!decisionMatch)return reply(200,state.get(slot));
    if(req.method!=='POST')return reply(405,{error:'METHOD_NOT_ALLOWED'});
    let size=0;const chunks=[];
    for await(const chunk of req){size+=chunk.length;if(size>2*1024*1024)return reply(413,{error:'STATE_TOO_LARGE'});chunks.push(chunk);}
-   const revision=state.save(slot,JSON.parse(Buffer.concat(chunks).toString()));return reply(200,{revision});
+   const payload=JSON.parse(Buffer.concat(chunks).toString());
+   if(decisionMatch)return decide?reply(200,await decide(slot,payload)):reply(404,{error:'DECISION_DISABLED'});
+   const revision=state.save(slot,payload);return reply(200,{revision});
   }catch(error){
    // Do not print filesystem paths, state contents or cookies.
-   console.error(JSON.stringify({kind:'state_operation_failed',code:error.code||'STATE_VALIDATION_FAILED'}));
+   console.error(JSON.stringify({kind:'state_operation_failed',code:error.code||(/^[A-Z_]{1,80}$/.test(error.message)?error.message:'STATE_VALIDATION_FAILED')}));
    return reply(409,{error:'STATE_OPERATION_FAILED'});
   }
  });

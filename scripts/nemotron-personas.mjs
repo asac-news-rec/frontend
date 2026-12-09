@@ -1,0 +1,103 @@
+import {createHash} from 'node:crypto';
+import {readFileSync, mkdirSync, writeFileSync} from 'node:fs';
+import {dirname, resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {parseArgs} from 'node:util';
+
+export const DATASET = 'nvidia/Nemotron-Personas-Korea';
+const DATASET_URL = `https://huggingface.co/datasets/${DATASET}`;
+import {TOPICS,TEXT_FIELDS,inferInterests} from './logging-load/persona-topics.mjs';
+export {inferInterests,extractArticleTopics} from './logging-load/persona-topics.mjs';
+
+export function reclassifyPersona(persona) {
+ if(persona?.is_synthetic!==true || typeof persona.origin_persona_id!=='string' || persona.reader_id!==`synthetic-nemotron-${hash(persona.origin_persona_id).slice(0,24)}` || typeof persona.persona!=='string')throw new Error('INVALID_GENERATED_PERSONA');
+ const fields=persona.source_fields??Object.fromEntries([...persona.persona.matchAll(/(?:^|\n)(persona|professional_persona|hobbies_and_interests|skills_and_expertise): ([\s\S]*?)(?=\n(?:persona|professional_persona|hobbies_and_interests|skills_and_expertise): |$)/g)].map(m=>[m[1],m[2]]));
+ if(typeof fields.persona!=='string'||!fields.persona.trim()||TEXT_FIELDS.some(f=>fields[f]!==undefined&&typeof fields[f]!=='string'))throw new Error('INVALID_SOURCE_FIELDS');
+ return {...persona,source_fields:fields,interests:inferInterests(fields),provenance:{...persona.provenance,transform_version:3}};
+}
+const hash = value => createHash('sha256').update(value).digest('hex');
+export function unitRandom(seed, key) { return parseInt(hash(`${seed}\0${key}`).slice(0,13),16) / 0x10000000000000; }
+
+export function convertPersonas(rows, {count=20, seed='42', source={}}={}) {
+ if (!Array.isArray(rows) || !Number.isSafeInteger(count) || count<1 || count>10000) throw new Error('INVALID_ROWS_OR_COUNT');
+ const unique = new Map();
+ let duplicates=0;
+ for (const [index,row] of rows.entries()) {
+  if (!row || typeof row.uuid!=='string' || !row.uuid.trim() || typeof row.persona!=='string' || !row.persona.trim()) throw new Error(`INVALID_SOURCE_ROW_${index}: uuid and persona required`);
+  for (const field of TEXT_FIELDS) if (row[field]!==undefined && row[field]!==null && typeof row[field]!=='string') throw new Error(`INVALID_SOURCE_FIELD_${index}_${field}`);
+  const uuid=row.uuid.trim();
+  if (unique.has(uuid)) { duplicates++; continue; }
+  unique.set(uuid,row);
+ }
+ if (unique.size<count) throw new Error(`INSUFFICIENT_PERSONAS: requested ${count}, unique ${unique.size}`);
+ const selected=[...unique.entries()].sort(([a],[b])=>hash(`${seed}\0${a}`).localeCompare(hash(`${seed}\0${b}`))).slice(0,count);
+ const personas=selected.map(([uuid,row])=>{
+  const interests=inferInterests(row);
+  return {
+   reader_id:`synthetic-nemotron-${hash(uuid).slice(0,24)}`,
+   persona:TEXT_FIELDS.filter(field=>row[field]?.trim()).map(field=>`${field}: ${row[field].trim()}`).join('\n'),
+   source_fields:Object.fromEntries(TEXT_FIELDS.filter(field=>typeof row[field]==='string').map(field=>[field,row[field]])),
+   is_synthetic:true,
+   origin_persona_id:uuid,
+   provenance:{dataset:DATASET,url:DATASET_URL,license:'CC-BY-4.0',...source,row_sha256:hash(JSON.stringify(row)),transform_version:3},
+   profile:{age:row.age??null,occupation:row.occupation??null,province:row.province??null},
+   interests,
+   behavior:{policy:'keyword-category-v1',assumption:true,preferred_click_probability:0.7,other_click_probability:0.05},
+  };
+ });
+ return {personas,summary:{input_rows:rows.length,unique_rows:unique.size,duplicates,selected:personas.length,seed:String(seed),without_interests:personas.filter(p=>!p.interests.length).length,category_counts:Object.fromEntries(Object.keys(TOPICS).map(category=>[category,personas.filter(p=>p.interests.some(i=>i.category===category)).length]))}};
+}
+
+export function chooseByRules(context, seed='42') {
+ const behavior=context.behavior;
+ if (!Array.isArray(context.interests) || behavior?.policy!=='keyword-category-v1' || ![behavior.preferred_click_probability,behavior.other_click_probability].every(p=>Number.isFinite(p)&&p>=0&&p<=1)) throw new Error('INVALID_RULE_PROFILE');
+ if (!Array.isArray(context.articles) || !context.articles.length || context.articles.some(a=>typeof a.category!=='string')) throw new Error('RULE_ARTICLE_CATEGORY_REQUIRED');
+ const preferred=context.articles.filter(a=>context.interests.some(i=>i.category===a.category));
+ const probability=preferred.length?behavior.preferred_click_probability:behavior.other_click_probability;
+ if (unitRandom(seed,`${context.reader_id}:click`)>=probability) return {article_id:null};
+ const pool=preferred.length?preferred:context.articles;
+ const index=Math.floor(unitRandom(seed,`${context.reader_id}:article`)*pool.length);
+ return {article_id:pool[index].article_id};
+}
+
+export async function fetchRows({limit=200,offset=0,fetchImpl=fetch}={}) {
+ if (!Number.isSafeInteger(limit)||limit<1||limit>10000||!Number.isSafeInteger(offset)||offset<0) throw new Error('INVALID_FETCH_RANGE');
+ const rows=[];
+ while (rows.length<limit) {
+  const length=Math.min(100,limit-rows.length);
+  const url=new URL('https://datasets-server.huggingface.co/rows');
+  url.search=new URLSearchParams({dataset:DATASET,config:'default',split:'train',offset:String(offset+rows.length),length:String(length)}).toString();
+  const response=await fetchImpl(url,{signal:AbortSignal.timeout(30000)});
+  if (!response.ok) throw new Error(`NEMOTRON_HTTP_${response.status}`);
+  const body=await response.json();
+  if (!Array.isArray(body.rows) || body.rows.length>length || body.rows.some(item=>!item.row || item.truncated_cells?.length)) throw new Error('INVALID_OR_TRUNCATED_DATASET_ROWS');
+  if (!body.rows.length) break;
+  rows.push(...body.rows.map(item=>item.row));
+ }
+ return rows;
+}
+
+async function main() {
+ const {values}=parseArgs({options:{input:{type:'string'},output:{type:'string'},count:{type:'string',default:'20'},seed:{type:'string',default:'42'},'pool-size':{type:'string',default:'200'},offset:{type:'string',default:'0'},reclassify:{type:'boolean'},help:{type:'boolean'}}});
+ if (values.help) { console.log('node scripts/nemotron-personas.mjs [--input local.json|local.jsonl] --output data/personas.json [--count 20 --seed 42 --pool-size 200 --offset 0] [--reclassify --input generated.json]'); return; }
+ const count=Number(values.count),limit=Number(values['pool-size']),offset=Number(values.offset);
+ if (!values.output) throw new Error('OUTPUT_REQUIRED');
+ if(values.reclassify&&!values.input)throw new Error('RECLASSIFY_INPUT_REQUIRED');
+ if (!Number.isSafeInteger(count)||count<1||count>10000) throw new Error('INVALID_COUNT');
+ let rows;
+ if (values.input) {
+  const raw=readFileSync(values.input,'utf8').replace(/^\uFEFF/,'').trim();
+  rows=values.input.endsWith('.jsonl')?raw.split(/\r?\n/).filter(line=>line.trim()).map(line=>JSON.parse(line)):JSON.parse(raw);
+ } else {
+  if (count>limit) throw new Error('COUNT_EXCEEDS_POOL_SIZE');
+  rows=await fetchRows({limit,offset});
+ }
+ const source={input_kind:values.input?'local-export':'huggingface-rows',input_sha256:hash(JSON.stringify(rows)),...(!values.input?{offset,pool_size:limit}:{})};
+ if(values.reclassify&&(!Array.isArray(rows)||!rows.length))throw new Error('INVALID_GENERATED_PERSONAS');
+ const {personas,summary}=values.reclassify?{personas:rows.map(reclassifyPersona),summary:{reclassified:rows.length}}:convertPersonas(rows,{count,seed:values.seed,source});
+ const output=resolve(values.output);
+ mkdirSync(dirname(output),{recursive:true});
+ writeFileSync(output,JSON.stringify(personas,null,2)+'\n',{flag:'wx'});
+ console.log(JSON.stringify({output,...summary}));
+}
+if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) main().catch(error=>{console.error(error.message);process.exitCode=1;});

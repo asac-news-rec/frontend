@@ -1,0 +1,18 @@
+{
+ "source":"hand-authored-fictional-fixture",
+ "readers":[
+  {"reader_id":"synthetic-demo-golf","persona":"주말에 골프 라운딩을 즐긴다."},
+  {"reader_id":"synthetic-demo-football","persona":"축구 경기를 즐긴다."},
+  {"reader_id":"synthetic-demo-ai","persona":"인공지능과 AI에 관심이 있다."},
+  {"reader_id":"synthetic-demo-photo","persona":"사진 촬영을 즐긴다."},
+  {"reader_id":"synthetic-demo-gardening","persona":"정원에서 꽃을 기르는 것을 즐긴다."}
+ ],
+ "articles":[
+  {"article_id":"fixture-golf","position":1,"category":"스포츠","title":"골프 대회가 열리는 주말","summary":"지역 선수들이 라운딩 경험을 나누는 가상 기사입니다."},
+  {"article_id":"fixture-football","position":2,"category":"스포츠","title":"축구 동호회의 새로운 시즌","summary":"지역 팀들이 함께 경기를 준비하는 가상 기사입니다."},
+  {"article_id":"fixture-ai","position":3,"category":"IT·과학","title":"AI 도구를 배우는 시민 강좌","summary":"인공지능을 일상에서 활용하는 방법을 소개하는 가상 기사입니다."},
+  {"article_id":"fixture-photo","position":4,"category":"문화","title":"사진으로 남기는 우리 동네","summary":"풍경 촬영을 즐기는 사람들의 가상 이야기입니다."},
+  {"article_id":"fixture-ai-summary","position":5,"category":"IT·과학","title":"도서관에서 만나는 새로운 수업","summary":"인공지능 활용법을 배우는 가상 수업을 소개합니다."},
+  {"article_id":"fixture-baseball","position":6,"category":"스포츠","title":"야구 경기장 운영 이야기","summary":"주말 경기 준비 과정을 그린 가상 기사입니다."}
+ ]
+}
