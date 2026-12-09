@@ -18,7 +18,7 @@ const likeEvery=Number(__ENV.LIKE_EVERY),recommendEvery=Number(__ENV.RECOMMEND_E
 const maxAttempts=Number(__ENV.COLLECT_HTTP_MAX_ATTEMPTS||6),deferSeconds=Number(__ENV.COLLECT_RETRY_DEFER_SECONDS||300);
 if(!Number.isInteger(maxAttempts)||maxAttempts<1||maxAttempts>6||!Number.isFinite(deferSeconds)||deferSeconds<1)throw new Error('INVALID_RETRY_POLICY');
 export const options={noCookiesReset:true,maxRedirects:0,systemTags:['status','method','name','scenario','expected_response'],
- scenarios:{collection:{executor:'constant-vus',vus:readers,duration:`${duration}s`,gracefulStop:'120s'}},thresholds:{checks:['rate==1']}};
+ scenarios:{collection:{executor:'constant-vus',vus:readers,duration:`${duration}s`,gracefulStop:'300s'}},thresholds:{checks:['rate==1']}};
 const completed=new Counter('completed_visits'),accepted=new Counter('events_accepted'),duplicates=new Counter('events_duplicate');
 const observer=createCollectionObserver({Counter,Trend,Rate});
 const deferredVisits=new Counter('visits_deferred'),recoveredVisits=new Counter('visits_recovered');
@@ -47,6 +47,7 @@ function requestWithRetry(method,path,body,name,reader,attempts=maxAttempts){
   if(reader!==undefined&&payload?.reader_id!==undefined)ensure(payload.reader_id===reader,'retry_reader_identity_verified');
   const transient=response.status===0||[408,429].includes(response.status)||response.status>=500;
   const ackTimeout=reader!==undefined&&response.status===200&&payload?.collection_enabled===false&&payload?.collection_retryable===true&&validFeed({...payload,collection_enabled:true},reader);
+  if(reader!==undefined&&response.status===200&&payload?.collection_enabled===false&&!ackTimeout)audit({kind:'collection_disabled_nonretryable',route:name,retryable_marker:payload?.collection_retryable===true});
   if(!transient&&!ackTimeout)return response;
   const reason=ackTimeout?'served_ack_timeout':'transient_http',wait=retryDelay(response,attempt);
   audit({kind:'request_retry',route:name,attempt:attempt+1,max_attempts:attempts,http_status:response.status,reason});
@@ -127,10 +128,13 @@ function collectVisit(data){
  }
  if(Date.now()<state.next_at){sleep(Math.min(30,(state.next_at-Date.now())/1000));return;}
  // Only an already-bound cookie makes anonymous issuance safe to retry.
+ ensure(!state.identity_issuance_pending,'anonymous_issuance_requires_reconciliation');
+ ensure(!state.reader_id||Boolean(state.cookies.news_reader),'bound_reader_cookie_required');
+ if(!state.reader_id){state.identity_issuance_pending=true;save(slot);}
  const issued=requestWithRetry('POST','/api/v1/user/anonymous',null,'user/anonymous',state.reader_id??undefined,state.reader_id&&state.cookies.news_reader?maxAttempts:1),id=json(issued)?.reader_id;
  ensure(issued.status===200&&typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id),'backend_reader_issued');
  ensure(state.reader_id===null||state.reader_id===id,'same_reader_after_resume');
- state.reader_id=id;save(slot);
+ state.reader_id=id;state.identity_issuance_pending=false;save(slot);
  const context={run_id:data.run_id,reader_slot:slot,vu:execution.vu.idInTest,reader_id:id,reader_key:group.reader.reader_key,persona:group.reader.origin_persona_id,visit:state.visits};
  audit({...context,kind:'reader_binding'});session(slot);
  if(recommendEvery&&!state.baseline_done){probe(context,group,state.visits===0&&state.clicks===0?'baseline':'first_observation');state.baseline_done=true;save(slot);}

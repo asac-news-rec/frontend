@@ -5,8 +5,8 @@
 | 지표 | 의미 |
 | --- | --- |
 | `event_delivery_attempts` | 이벤트 HTTP 전송 시작 횟수. 첫 시도 포함 |
-| `event_delivery_retries` | 같은 delivery 루프에서 실제 시작한 두 번째·세 번째 전송 횟수 |
-| `events_unconfirmed` | ACK와 simulator 출처 검증을 완료하지 못한 이벤트 수. 세션 재발급 실패 포함 |
+| `event_delivery_retries` | 같은 delivery 루프에서 실제 시작한 두 번째부터 여섯 번째 전송 횟수 |
+| `events_unconfirmed` | ACK와 simulator 출처 검증을 완료하지 못한 delivery 묶음 수. 세션 재발급 실패 포함. 고유 이벤트 수가 아님 |
 | `remote_requests` | 외부 API 호출 횟수. 로컬 체크포인트 제외 |
 | `remote_http_failed` | 외부 호출 중 HTTP 상태가 200~299가 아닌 비율. 전송 예외도 실패 |
 | `remote_elapsed_ms` | 외부 HTTP 호출 시작~반환/예외까지의 전체 시간(ms). 연결 수립·대기 포함 |
@@ -22,6 +22,8 @@
 Cloud Shell의 임시 준비 유지 프로세스는 24시간 운영 보장이 아닙니다. 12/7 실행에서는 정상 종료 표시 없이 로그가 끊겼습니다. 최소 인스턴스·시작 준비 검사·실패 알림 정책은 인프라에서 결정합니다. 응답 제한 보완(#85)은 실제 처리 속도 개선과 구분합니다.
 
 ACK 검증 성공 후 체크포인트 저장이 실패한 경우에는 미확인 이벤트로 세지 않습니다. 체크포인트 오류와 pending 상태를 별도로 확인합니다.
+
+한 묶음의 6회 실패는 finally에서 unconfirmed를 한 번 기록한 뒤 pending/queue 그대로 보류 체크포인트를 저장합니다. 다음 묶음도 실패하면 같은 event_id가 다시 집계될 수 있습니다. 복구의 duplicate ACK는 해당 묶음에서 duplicate 한 번, cursor 증가와 pending 해제를 저장하며 이전 unconfirmed를 차감하지 않습니다. 따라서 두 지표의 합은 고유 이벤트 수가 아닙니다. 최종 미해결 수는 audit의 event_id별 ACK 대조와 pending으로 판단합니다. ACK 직후 체크포인트 전에 종료되면 duplicate 지표도 다음 실행에 다시 잡힐 수 있습니다.
 
 ## 실패 및 재실행 해석
 

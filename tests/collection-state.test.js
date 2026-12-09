@@ -45,6 +45,20 @@ test('collection schedule slows KST midnight and schedules from now without catc
  assert.equal(nextVisitAt(night,1500,2100,0.5)-night,5400000);
 });
 
+test('deferred visit, pending ID, queue and ambiguous issuance survive encrypted restart',()=>{
+ const options={directory:mkdtempSync(resolve('data/collection-deferred-')),key:Buffer.alloc(32,17),fingerprint:'deferred',readers:1,initialSpreadMs:0,resumeSpreadMs:0,now:()=>1000};
+ const first=openCollectionState(options),saved=first.get(0);
+ Object.assign(saved,{pending:{kind:'event',event:{event_id:'unchanged'}},queue:[{article_id:'a'}],next_at:301000,deferred_visit:{route:'behavior/events',reason:'event_ack_unconfirmed',failures:1},identity_issuance_pending:true});
+ first.save(0,saved);first.close();
+ const second=openCollectionState({...options,now:()=>2000});
+ try{
+  assert.equal(second.get(0).pending.event.event_id,'unchanged');
+  assert.deepEqual(second.get(0).queue,saved.queue);assert.equal(second.get(0).next_at,301000);
+  assert.equal(second.get(0).identity_issuance_pending,true);
+  assert.deepEqual(second.summary().readers[0].deferred,saved.deferred_visit);
+ }finally{second.close();}
+});
+
 test('container checkpoint resumes with a different ephemeral PID lock directory',()=>{
  const directory=mkdtempSync(resolve('data/collection-container-state-'));
  const options={directory,key:Buffer.alloc(32,9),fingerprint:'container',readers:1,initialSpreadMs:0};

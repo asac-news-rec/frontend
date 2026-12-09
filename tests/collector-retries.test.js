@@ -38,6 +38,27 @@ test('same event payload survives five failures and duplicate ACK on the sixth a
  h.api.deliver(0,{},{});assert.equal(h.api.getState().pending,null);assert.equal(h.api.getState().exposures,1);
  assert.equal(new Set(h.calls.map(c=>c.body)).size,1);assert.equal(h.calls.length,6);
 });
+
+test('exhausted event burst recovers with duplicate ACK and advances cursor once',()=>{
+ const h=harness([...Array(6).fill(response(503)),response(200,{results:[{event_id:'event',status:'duplicate'}]})]);
+ h.api.setState({revision:0,reader_id:'reader',pending:{event:{event_id:'event',event_type:'exposure'}},queue:[{}],cursor:0,exposures:0});
+ assert.throws(()=>h.api.deliver(0,{},{}),/VISIT_DEFERRED/);
+ assert.equal(h.api.getState().pending.event.event_id,'event');assert.equal(h.api.getState().cursor,0);
+ h.api.deliver(0,{},{});assert.equal(h.api.getState().cursor,1);assert.equal(h.api.getState().pending,null);
+ assert.equal(new Set(h.calls.map(c=>c.body)).size,1);
+ assert.equal(h.audit.filter(r=>r.kind==='event_unconfirmed').length,1);
+ assert.equal(h.audit.filter(r=>r.kind==='event_ack').length,1);
+});
+
+test('lost first issuance cannot automatically create another reader after deferral',()=>{
+ const h=harness([response(0)]);
+ h.api.setState({revision:0,reader_id:null,cookies:{},next_at:0,queue:null,pending:null,visits:0,clicks:0,seen:{},liked:[]});
+ h.api.iteration({run_id:'run'});assert.equal(h.calls.length,1);
+ assert.equal(h.api.getState().identity_issuance_pending,true);
+ h.advance(301000);
+ assert.throws(()=>h.api.iteration({run_id:'run'}),/anonymous_issuance_requires_reconciliation/);
+ assert.equal(h.calls.length,1);
+});
 test('six failed reader requests defer only that reader and another reader completes',()=>{
  const id='00000000-0000-7000-8000-000000000001';
  const bad=Array(6).fill(response(503));
