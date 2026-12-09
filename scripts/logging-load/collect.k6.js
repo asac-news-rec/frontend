@@ -149,7 +149,7 @@ function collectVisit(data){
  if(state.queue===null){
   let viewed=state.decision_view;
   if(!viewed){
-  const filter=isNemotron(group.reader)?{}:{category:interestCategories(group.reader)[0]};
+  const filter={sort_by:'recommended'};
   const response=requestWithRetry('POST','/api/v1/news/feed',JSON.stringify(filter),'news/feed',id),feed=json(response);
   if(response.status!==200||!validFeed(feed,id))audit({...context,kind:'feed_validation_failed',http_status:response.status,collection_enabled:feed?.collection_enabled,item_count:Array.isArray(feed?.items)?feed.items.length:null,has_request_id:typeof feed?.request_id==='string',has_served_at:Number.isFinite(Date.parse(feed?.served_at)),reader_matches:feed?.reader_id===undefined||feed.reader_id===id});
   ensure(response.status===200&&validFeed(feed,id),'feed_and_served_ack_verified');

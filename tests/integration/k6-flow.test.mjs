@@ -18,7 +18,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:[{reader_key:'r',origin_persona_id:'synthetic-tech'}],articles:[{article_key:'a'}]}));
  const listen=async server=>{server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(r=>server.close(r)));return `http://127.0.0.1:${server.address().port}`;};
  const token=randomUUID(),secret=randomUUID(),simulatorToken='fixture-simulator-token-1234567890';let issued=0,lose=true,unavailable=false,duplicate=0,expectedSource='browser';
- const offered=new Map(),actions=new Map(),feedReaders=[],likes=new Set(),interests=new Map();
+ const offered=new Map(),actions=new Map(),feedReaders=[],likes=new Set();
  const categories=['테크·과학','스포츠','문화','사회','건강'];
  let likeRequests=0,likeFailure=false,alreadyLiked=false,recommendationEmpty=false,recommendationUnavailable=false;
  const sign=id=>createHmac('sha256',secret).update(id).digest('hex');
@@ -49,23 +49,20 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
    return reply(res,200,{reader_id:id});
   }
   if(!id)return reply(res,401,{});
-  if(req.url==='/api/v1/news/fixture-article/like'){
+  if(/^\/api\/v1\/news\/fixture-article-\d\/like$/.test(req.url)){
    assert.equal(req.method,'PUT');likeRequests++;
    if(likeFailure)return reply(res,503,{});
    const changed=!alreadyLiked&&!likes.has(id);likes.add(id);
-   return reply(res,200,{article_id:'fixture-article',is_liked:true,changed});
+   return reply(res,200,{article_id:req.url.split('/')[4],is_liked:true,changed});
   }
   assert.equal(req.url,'/api/v1/news/feed');feedReaders.push(id);
   const chunks=[];for await(const c of req)chunks.push(c);
   const filters=JSON.parse(Buffer.concat(chunks).toString());
-  if(filters.category!==undefined){assert(categories.includes(filters.category));interests.set(id,filters.category);}
-  if(filters.sort_by==='recommended'){
-   assert.deepEqual(filters,{sort_by:'recommended'});
-   if(recommendationUnavailable)return reply(res,503,{});
-   if(recommendationEmpty)return reply(res,200,{request_id:randomUUID(),served_at:new Date().toISOString(),next_cursor:null,items:[]});
-  }
-  const category=filters.category??interests.get(id)??'스포츠';
-  reply(res,200,{request_id:randomUUID(),served_at:new Date().toISOString(),next_cursor:null,items:[{article_id:'fixture-article',category,title:'fixture 기사',impression_id:randomUUID(),position:1,...(filters.sort_by==='recommended'?{model_version:'fixture-model',score:0.5}: {})}]});
+  assert.equal(req.method,'POST');assert.deepEqual(filters,{sort_by:'recommended'});
+  if(recommendationUnavailable)return reply(res,503,{});
+  if(recommendationEmpty)return reply(res,200,{request_id:randomUUID(),served_at:new Date().toISOString(),next_cursor:null,items:[]});
+  // The server offers mixed categories; interest selection must happen client-side.
+  reply(res,200,{request_id:randomUUID(),served_at:new Date().toISOString(),next_cursor:null,items:categories.map((category,i)=>({article_id:'fixture-article-'+i,category,title:'fixture 기사',impression_id:randomUUID(),position:i+1,model_version:'fixture-model',score:0.5}))});
  }));
  const reserve=createServer();reserve.listen(0,'127.0.0.1');await once(reserve,'listening');const port=reserve.address().port;await new Promise(r=>reserve.close(r));
  const base=`http://127.0.0.1:${port}`;
@@ -82,18 +79,22 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
   return {code,output,audit,summary:JSON.parse(result)};
  };
  const good=await run('success',2);assert.equal(good.code,0,good.output);
- assert.equal(issued,2);assert.equal(offered.size,4);assert.equal(actions.size,4);assert.equal(duplicate,1);
+ assert.equal(issued,2);assert.equal(offered.size,20);assert.equal(actions.size,4);assert.equal(duplicate,1);
  assert.equal(new Set(feedReaders).size,2);assert.equal(good.summary.metrics.completed_visits.values.count,4);
  assert.equal(good.summary.metrics.events_duplicate.values.count,1);
  const load=await run('arrival-rate',1,'load');assert.equal(load.code,0,load.output);
  const arrivals=load.summary.metrics.completed_visits.values.count;
  assert(arrivals>=4&&arrivals<=5); // A visit on the duration boundary is scheduler-dependent.
  assert.equal(actions.size,4+arrivals);
+ await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:[{reader_key:'r',origin_persona_id:'synthetic-tech'}],articles:[{article_key:'a',backend_article_id:'fixture-article-0'}]}));
+ const mapped=await run('mapped',1,'smoke','mapped');assert.equal(mapped.code,0,mapped.output);
  const interest=await run('interest',4,'smoke','interest');
  assert.equal(interest.code,0,interest.output);
  assert.equal(interest.summary.metrics.completed_visits.values.count,4);
  assert.equal(interest.summary.metrics.events_accepted.values.count,4);
  assert(interest.audit.some(r=>r.kind==='interest_selection'));
+ assert(interest.audit.filter(r=>r.kind==='feed').every(r=>r.filter.sort_by==='recommended'&&Object.keys(r.filter).length===1&&r.items.length===5));
+ assert(interest.audit.filter(r=>r.kind==='interest_selection').every(r=>r.eligible===1&&r.selected.every(i=>i.category==='테크·과학')));
  assert.equal(interest.summary.inference_verified,false);
  const withLikes=await run('likes',4,'smoke','interest','1');
  assert.equal(withLikes.code,0,withLikes.output);
@@ -118,7 +119,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  assert.equal(probes.filter(r=>r.phase==='baseline').length,100);
  assert.equal(probes.filter(r=>r.phase==='after_activity').length,100);
  assert(probes.every(r=>r.filter.sort_by==='recommended'&&r.filter.category===undefined&&r.model_metadata_present));
- assert(probes.filter(r=>r.phase==='after_activity').every(r=>r.interest_match_ratio===1));
+ assert(probes.filter(r=>r.phase==='after_activity').every(r=>r.interest_match_ratio===0.2));
  assert.equal(cohort.summary.metrics.likes_changed.values.count,100);
  const cohortReport=await interestReport(cohort.audit);
  assert.equal(cohortReport.all_configured_readers_observed,true);assert.equal(cohortReport.identity_conflicts,0);
@@ -129,9 +130,11 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  await writeFile(patterns,JSON.stringify({metadata:{run_id:'fixture'},sessions:[{session_key:'s',reader_key:'r',offered_article_keys:['a'],clicks:[{article_key:'a'}]}]}));
  await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:[{reader_key:'r',origin_persona_id:'synthetic-tech'}],articles:[{article_key:'a'}]}));
  recommendationEmpty=true;
+ const beforeEmptyFeed=actions.size;
  const emptyRecommendation=await run('empty-recommendation',1,'smoke','interest','0',{RECOMMEND_EVERY:'1'});
- assert.equal(emptyRecommendation.code,0,emptyRecommendation.output);
- assert(emptyRecommendation.audit.filter(r=>r.kind==='recommendation_snapshot').every(r=>r.returned===0&&r.interest_match_ratio===null));
+ assert.notEqual(emptyRecommendation.code,0);assert.equal(actions.size,beforeEmptyFeed);
+ const emptyProbes=emptyRecommendation.audit.filter(r=>r.kind==='recommendation_snapshot');
+ assert.equal(emptyProbes.length,1);assert.equal(emptyProbes[0].returned,0);assert.equal(emptyProbes[0].interest_match_ratio,null);
  recommendationEmpty=false;recommendationUnavailable=true;
  const beforeRecommendationFailure=actions.size;
  const failedRecommendation=await run('recommendation-outage',1,'smoke','interest','0',{RECOMMEND_EVERY:'1'});
@@ -158,7 +161,7 @@ test('k6 maintains reader cookies, replays lost ACK unchanged, and stops on coll
  await writeFile(mapping,JSON.stringify({run_id:'fixture',readers:personaIds.map((origin_persona_id,i)=>({reader_key:'r'+i,origin_persona_id})),articles:[{article_key:'a'}]}));
  const collect=async name=>{
   const prefix=resolve(dir,name);
-  const child=spawn(process.execPath,['scripts/logging-load/collect.mjs'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:'5',DURATION_SECONDS:'7',COLLECT_MIN_INTERVAL_SECONDS:'1',COLLECT_MAX_INTERVAL_SECONDS:'1',COLLECT_INITIAL_SPREAD_SECONDS:'0',COLLECT_RESUME_SPREAD_SECONDS:'0',COLLECT_NIGHT_MULTIPLIER:'1',LIKE_EVERY:'1',RECOMMEND_EVERY:'1',COLLECT_SIMULATOR_TOKEN:simulatorToken,COLLECT_STATE_DIR:resolve(dir,'collection-state'),COLLECT_STATE_KEY:Buffer.alloc(32,7).toString('base64'),COLLECT_OUTPUT_PREFIX:prefix},stdio:['ignore','pipe','pipe']});
+  const child=spawn(process.execPath,['scripts/logging-load/collect.mjs'],{env:{...process.env,BASE_URL:base,PATTERNS:patterns,MAPPING:mapping,VUS:'5',DURATION_SECONDS:'7',COLLECT_MIN_INTERVAL_SECONDS:'1',COLLECT_MAX_INTERVAL_SECONDS:'1',COLLECT_INITIAL_SPREAD_SECONDS:'0',COLLECT_RESUME_SPREAD_SECONDS:'0',COLLECT_NIGHT_MULTIPLIER:'1',COLLECT_SLEEP_ENABLED:'0',LIKE_EVERY:'1',RECOMMEND_EVERY:'1',COLLECT_SIMULATOR_TOKEN:simulatorToken,COLLECT_STATE_DIR:resolve(dir,'collection-state'),COLLECT_STATE_KEY:Buffer.alloc(32,7).toString('base64'),COLLECT_OUTPUT_PREFIX:prefix},stdio:['ignore','pipe','pipe']});
   let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
   const kill=setTimeout(()=>child.kill(),15000);const [code]=await once(child,'close');clearTimeout(kill);
   assert.equal(code,0,output);

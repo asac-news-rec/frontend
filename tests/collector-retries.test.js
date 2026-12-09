@@ -30,7 +30,21 @@ test('collector drops an unpaid deferred view and fetches fresh impressions the 
  h.api.iteration({run_id:'run'});assert.equal(h.api.getState().decision_view,null);assert.equal(h.api.getState().queue,null);
  h.advance(86400000);h.api.iteration({run_id:'run'});
  assert.equal(h.decisions[0].articles[0].impression_id,'old');assert.equal(h.decisions[1].articles[0].impression_id,'fresh');
+ const feeds=h.calls.filter(c=>c.url.endsWith('/api/v1/news/feed'));
+ assert.equal(feeds.length,2);
+ for(const call of feeds){assert.equal(call.method,'POST');assert.deepEqual(JSON.parse(call.body),{sort_by:'recommended'});}
  assert.equal(h.calls.filter(c=>c.url.endsWith('/events')).length,0);
+});
+test('regular collector requests only recommended candidates, including feed retries',()=>{
+ const id='00000000-0000-7000-8000-000000000001';
+ const h=harness([response(200,{reader_id:id}),response(200,{reader_id:id}),response(503),response(503),response(200,{...feed,reader_id:id,collection_enabled:true})]);
+ h.api.setState({revision:0,reader_id:id,cookies:{news_reader:'stable-cookie'},next_at:0,queue:null,pending:null,visits:0,clicks:0,seen:{},liked:[]});
+ h.api.iteration({run_id:'run'});
+ const feeds=h.calls.filter(c=>c.url.endsWith('/api/v1/news/feed'));
+ assert.equal(feeds.length,3);
+ for(const call of feeds){assert.equal(call.method,'POST');assert.deepEqual(JSON.parse(call.body),{sort_by:'recommended'});}
+ assert.deepEqual(JSON.parse(JSON.stringify(h.audit.find(r=>r.kind==='feed').filter)),{sort_by:'recommended'});
+ assert.equal(h.api.getState().visits,1);
 });
 test('fifth transient failure followed by sixth success returns only the ACK-confirmed feed',()=>{
  const good={...feed,collection_enabled:true,items:[{...feed.items[0],impression_id:'new-impression'}]};

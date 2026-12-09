@@ -33,7 +33,7 @@ const server=createServer(async(req,res)=>{
    assert.equal(body.reader_id,person.id);res.setHeader('Set-Cookie',['news_behavior=fixture-session; Path=/','news_behavior_reader=fixture-proof; Path=/']);reply={reader_id:person.id,source:'simulator'};
   }else if(req.url==='/api/v1/news/feed'){
    assert.equal(cookie.news_behavior,'fixture-session');
-   assert.ok(body.sort_by===undefined||body.sort_by==='recommended');assert.equal(body.category,undefined);
+   assert.equal(req.method,'POST');assert.deepEqual(body,{sort_by:'recommended'});
    const items=[{article_id:'golf',title:'골프 소식'},{article_id:'football',title:'축구 소식'}];
    if(body.sort_by==='recommended'&&person.clicks.at(-1)==='football')items.reverse();
    items.forEach((i,n)=>{i.position=n+1;i.category='스포츠';i.impression_id=randomUUID();i.model_version='fixture-only';impressions.set(i.impression_id,{reader:person.id,article:i.article_id});});
@@ -65,6 +65,8 @@ async function run(name,extra={}){
  assert.ok(report.comparisons.every(r=>r.before));
  assert.ok(report.comparisons.every(r=>r.active_topics.topic_match_ratio===0.5||r.active_topics.topic_match_ratio===0));
  const audit=readFileSync(prefix+'-audit.jsonl','utf8').trim().split('\n').map(JSON.parse);
+ const feeds=audit.filter(r=>r.kind==='feed');assert.ok(feeds.length>=count);
+ for(const row of feeds)assert.deepEqual(row.filter,{sort_by:'recommended'});
  assert.ok(audit.some(r=>r.kind==='recommendation_snapshot'&&r.phase==='after_activity'));
  for(const name of readdirSync(dir+'/state'))assert.ok(!readFileSync(dir+'/state/'+name,'utf8').includes('fixture-session'));
  assert.ok(!JSON.stringify(report).includes('fixture-session'));
