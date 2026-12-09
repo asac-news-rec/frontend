@@ -30,6 +30,8 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - name: Verify collector button controls without cloud access
+        run: python3 -m unittest discover -s tests/integration -p collector_control_test.py -v
       - run: npm run build
       - name: Verify the production image
         run: |

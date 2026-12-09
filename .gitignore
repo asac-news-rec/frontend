@@ -20,3 +20,4 @@ agent.local.md
 .claude/settings.local.json
 
 .local/
+__pycache__/

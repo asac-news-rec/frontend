@@ -1,0 +1,79 @@
+name: 가상 독자 수집 제어
+run-name: 수집 ${{ inputs.operation }} · ${{ github.actor }}
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: 실행 작업
+        type: choice
+        options: [status, start, stop]
+        default: status
+        required: true
+      selection:
+        description: 기사 선택 방식 (시작에만 적용)
+        type: choice
+        options: [llm, topics]
+        default: llm
+      hours:
+        description: 실행 시간 (시작에만 적용)
+        type: choice
+        options: ['1', '6', '24']
+        default: '1'
+      interval_minutes:
+        description: 평균 방문 간격 (시작에만 적용)
+        type: choice
+        options: ['5', '10', '30']
+        default: '10'
+      daily_budget_usd:
+        description: 하루 LLM 예산 달러 (시작에만 적용)
+        type: choice
+        options: ['0.5', '1', '2', '5']
+        default: '2'
+      job_name:
+        description: 중지할 Job 이름 (status 결과에서 확인)
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  authorize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: 본인 계정과 main 최초 실행 확인
+        run: node scripts/collector-control/authorize.mjs
+  control:
+    needs: authorize
+    if: github.actor_id == '112751572' && github.actor == 'hosose' && github.triggering_actor == 'hosose' && github.run_attempt == 1 && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: collector-production
+    concurrency:
+      group: nemotron-100-production-control
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      COLLECTOR_ENABLED: ${{ vars.COLLECTOR_ENABLED }}
+      COLLECTOR_CLUSTER: ${{ vars.COLLECTOR_CLUSTER }}
+      COLLECTOR_IMAGE: ${{ vars.COLLECTOR_IMAGE }}
+      COLLECTOR_WIF: ${{ vars.COLLECTOR_WORKLOAD_IDENTITY_PROVIDER }}
+      COLLECTOR_SERVICE_ACCOUNT: ${{ vars.COLLECTOR_SERVICE_ACCOUNT }}
+      CONTROL_INPUTS: ${{ toJSON(inputs) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: 실행 설정 검증
+        run: python3 scripts/collector-control/dispatch.py --validate
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.COLLECTOR_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.COLLECTOR_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
+      - name: GKE 수집 작업 제어
+        run: python3 scripts/collector-control/dispatch.py

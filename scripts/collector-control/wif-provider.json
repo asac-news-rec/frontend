@@ -1,0 +1,7 @@
+{
+  "workloadIdentityPoolId": "collector-button",
+  "workloadIdentityPoolProviderId": "github",
+  "oidc": {"issuerUri": "https://token.actions.githubusercontent.com"},
+  "attributeMapping": {"google.subject": "assertion.actor_id"},
+  "attributeCondition": "assertion.repository_owner_id == '349611381' && assertion.repository_id == '1437850587' && assertion.actor_id == '112751572' && assertion.ref == 'refs/heads/main' && assertion.event_name == 'workflow_dispatch' && assertion.run_attempt == '1' && assertion.workflow_ref == 'asac-news-rec/frontend/.github/workflows/collector-control.yml@refs/heads/main' && assertion.environment == 'collector-production'"
+}
