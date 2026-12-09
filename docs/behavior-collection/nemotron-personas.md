@@ -99,7 +99,7 @@ node scripts/logging-load/collect.mjs
 
 Nemotron 모드는 카테고리 필터 없는 피드에서 실제 노출 대상으로 정한 최대 5개 기사의 제목/요약을 관심 주제와 비교합니다. 매 방문 최대 한 번 클릭하며 관련 주제가 없으면 노출만 쌓습니다. 로컬의 주제·가중치 규칙을 공유하고 방문별 결정에는 k6/Node 공통의 결정적 32비트 해시 난수를 사용합니다(로컬 실험의 SHA-256 난수와 선택 결과가 같다고 보장하지 않습니다). 선택된 queue와 event_id는 먼저 저장하고 재시도 때 그대로 재사용합니다. 한국어 시연 카테고리를 서버 카테고리에 임의로 치환하지 않습니다.
 
-Nemotron의 기본 `RECOMMEND_EVERY=1`, `COLLECT_VERIFY_AFTER=1`입니다. 매 실행 첫 방문 전(`baseline` 또는 `before_activity`)과 행동 후(`after_activity`)에 **카테고리 필터 없이** `sort_by=recommended`를 조회합니다. 추천 기사·순위·점수·model_version·features_as_of(서버가 제공하는 경우), 관심 주제 일치율, 일치 근거를 보존합니다. 종료 검증은 저장된 쿠키로 같은 독자인지 다시 확인하고, 클릭 이력이 없는 공통 대조 독자 한 명과 비교합니다. 갱신된 쿠키도 암호화 상태에 저장하며 방문 예정 시각은 바꾸지 않습니다.
+Nemotron의 기본 `RECOMMEND_EVERY=1`입니다. 매 실행 첫 방문 전(`baseline` 또는 `before_activity`)과 행동 후(`after_activity`)에 **카테고리 필터 없이** `sort_by=recommended`를 조회합니다. 추천 기사·순위·점수·model_version·features_as_of(서버가 제공하는 경우), 관심 주제 일치율, 일치 근거를 보존합니다. 수면 일정이 기본 적용되므로 종료 시 전체 독자를 깨우는 `COLLECT_VERIFY_AFTER`는 기본 0입니다. 주간의 별도 검증에서 1로 지정하면 저장된 쿠키로 같은 독자인지 다시 확인하고, 클릭 이력이 없는 공통 대조 독자 한 명과 비교합니다. 갱신된 쿠키도 암호화 상태에 저장하며 방문 예정 시각은 바꾸지 않습니다. 독자별 수면과 DeepSeek 선택 연결은 [상시 수집 설정](llm-continuous-collection.md)을 따르세요.
 
 `*-audit.jsonl`에는 선택 근거/전후 추천, `*-state-summary.json`에는 프로필↔서버 독자와 누적 행동 수, `*-verification.json`에는 동일 독자 확인·대조군·주제 일치율이 있습니다. 쿠키 값은 보고서에 포함하지 않습니다. 재시작 후 방문 예정 시각이 아직 오지 않았다면 행동이 없을 수 있고, 이 경우 검증 성공으로 간주하지 않습니다. 피처 반영 지연·모델/fallback 경로는 별도 확인해야 하므로 `personalization_verified`는 자동으로 true가 되지 않습니다. 합성 관심사 일치율은 실제 사용자 추천 만족도 지표가 아닙니다.
 

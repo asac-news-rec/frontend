@@ -52,6 +52,8 @@ const server=createServer(async(req,res)=>{
 server.listen(0,'127.0.0.1');await once(server,'listening');
 const env={...process.env,BASE_URL:`http://127.0.0.1:${server.address().port}`,PERSONAS:dir+'/personas.json',COLLECT_STATE_DIR:dir+'/state',COLLECT_STATE_KEY:randomBytes(32).toString('base64'),COLLECT_SIMULATOR_TOKEN:token,DURATION_SECONDS:count>3?'60':'7',COLLECT_MIN_INTERVAL_SECONDS:count>3?'60':'10',COLLECT_MAX_INTERVAL_SECONDS:count>3?'60':'10',COLLECT_NIGHT_MULTIPLIER:'1',COLLECT_INITIAL_SPREAD_SECONDS:count>3?'30':'0',COLLECT_RESUME_SPREAD_SECONDS:count>3?'30':'0',LIKE_EVERY:'0',K6_NO_USAGE_REPORT:'true'};
 delete env.PATTERNS;delete env.MAPPING;delete env.VUS;
+env.COLLECT_SLEEP_ENABLED='0'; // Wall-clock-independent protocol fixture; sleep has separate boundary tests.
+if(process.env.LLM_LIVE_TEST==='1')Object.assign(env,{COLLECT_SELECTION:'llm',DURATION_SECONDS:'12',COLLECT_MIN_INTERVAL_SECONDS:'20',COLLECT_MAX_INTERVAL_SECONDS:'20'});
 async function run(name,extra={}){
  const prefix=dir+'/'+name,child=spawn(process.execPath,['scripts/logging-load/collect.mjs'],{env:{...env,...extra,COLLECT_OUTPUT_PREFIX:prefix},stdio:['ignore','pipe','pipe'],timeout:count>3?240000:45000});
  let logs='';child.stdout.on('data',b=>logs+=b);child.stderr.on('data',b=>logs+=b);
@@ -79,6 +81,12 @@ try{
  assert.ok(second.state.readers.every((r,i)=>r.visits>first.state.readers[i].visits));
  assert.equal(second.report.collection.readers,count);
  assert.ok(second.audit.some(r=>r.kind==='recommendation_snapshot'&&r.phase==='before_activity'));
+ if(process.env.LLM_LIVE_TEST==='1'){
+  const choices=[...first.audit,...second.audit].filter(r=>r.kind==='interest_selection');
+  assert.ok(choices.length>=count*2);assert.ok(choices.every(r=>r.policy==='nemotron-llm-v1'&&r.decision.status==='ok'));
+  assert.ok(first.audit.some(r=>r.kind==='event_ack'&&r.article_id==='golf'));
+  console.log(JSON.stringify({live_llm:true,choices:choices.length,cost_usd:choices.reduce((sum,r)=>sum+(r.decision.usage?.cost_usd??0),0)}));
+ }
  assert.equal(second.report.pending_readers.length,0);
  console.log(JSON.stringify({verified:true,real_k6:true,network:'loopback-only',readers:count,runs:2,requests,unique_events:events.size,same_readers_after_restart:true,cookies_encrypted:true,duplicate_retry_verified:true,recommendation_before_after:true,personalization_quality_verified:false}));
 }finally{server.close();server.closeAllConnections();}

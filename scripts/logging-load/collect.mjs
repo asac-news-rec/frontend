@@ -11,6 +11,9 @@ import {openCollectionState,collectionStateServer} from './collection-state.mjs'
 import {verifyCollection} from './verify-collection.mjs';
 import {simulatorToken} from './simulator-auth.mjs';
 import {collectionChildEnv,finishCollectionState} from './collection-process.mjs';
+import {readerSleepProfile} from './collection-schedule.mjs';
+import {createCollectionLlm} from './collection-llm.mjs';
+import {DEFAULT_READER_MODEL} from '../llm-reader-selection.mjs';
 
 const base=origin(process.env.BASE_URL,process.env.ALLOW_REMOTE_LOAD);
 const collectorToken=simulatorToken(process.env,base);
@@ -26,6 +29,9 @@ const min=integer(process.env.COLLECT_MIN_INTERVAL_SECONDS,1500,local?1:60,86400
 const spread=integer(process.env.COLLECT_INITIAL_SPREAD_SECONDS,min,0,86400),resumeSpread=integer(process.env.COLLECT_RESUME_SPREAD_SECONDS,60,0,86400);
 const likeEvery=integer(process.env.LIKE_EVERY,3,0,10000),recommendEvery=integer(process.env.RECOMMEND_EVERY,personas?1:0,0,10000);
 const nightMultiplier=integer(process.env.COLLECT_NIGHT_MULTIPLIER,3,1,24);
+const selection=process.env.COLLECT_SELECTION??'topics',sleepEnabled=process.env.COLLECT_SLEEP_ENABLED!=='0';
+if(!['topics','llm'].includes(selection)||selection==='llm'&&!personas)throw new Error('INVALID_COLLECTION_SELECTION');
+if(selection==='llm'&&!process.env.OPENROUTER_API_KEY?.trim())throw new Error('OPENROUTER_API_KEY_REQUIRED');
 const keyText=process.env.COLLECT_STATE_KEY??(process.env.COLLECT_KEY_FILE?readFileSync(process.env.COLLECT_KEY_FILE,'utf8').trim():'');
 if(!/^[A-Za-z0-9+/]{43}=$/.test(keyText))throw new Error('BASE64_STATE_KEY_REQUIRED');
 if(!process.env.COLLECT_STATE_DIR)throw new Error('COLLECT_STATE_DIR_REQUIRED');
@@ -41,22 +47,28 @@ try{
   const saved=state.get(slot);
   if((saved.collection_source??'browser')!==collectionSource&&(saved.pending||saved.queue))throw new Error('SOURCE_MIGRATION_REQUIRES_RECONCILIATION');
   if(saved.collection_source==='simulator'&&collectionSource!=='simulator')throw new Error('SIMULATOR_SOURCE_DOWNGRADE_REJECTED');
+  if((saved.selection_policy??'topics')!==selection&&(saved.pending||saved.queue||saved.decision_view))throw new Error('SELECTION_MIGRATION_REQUIRES_RECONCILIATION');
  }
  for(let slot=0;slot<readers;slot++){
   const saved=state.get(slot);
-  if(saved.collection_source!==collectionSource)state.save(slot,{...saved,collection_source:collectionSource});
+  state.save(slot,{...saved,collection_source:collectionSource,selection_policy:selection,...(sleepEnabled&&!saved.sleep_profile?{sleep_profile:readerSleepProfile(data.groups[slot%data.groups.length].reader.reader_key+':'+slot)}:{})});
  }
 }catch(error){state.close();throw error;}
-const token=randomBytes(32).toString('hex'),server=collectionStateServer(state,token);
+let decide;
+try{if(selection==='llm')decide=createCollectionLlm({state,groups:data.groups,apiKey:process.env.OPENROUTER_API_KEY,model:process.env.OPENROUTER_MODEL??DEFAULT_READER_MODEL,dailyBudget:Number(process.env.COLLECT_LLM_DAILY_BUDGET_USD??2)});}catch(error){state.close();throw error;}
+const token=randomBytes(32).toString('hex'),server=collectionStateServer(state,token,decide);
 server.listen(0,'127.0.0.1');await once(server,'listening');
+const selectionEnv={COLLECT_SELECTION:selection,COLLECT_SLEEP_ENABLED:sleepEnabled?'1':'0'};
 const env={...collectionChildEnv(process.env),VUS:String(readers),DURATION_SECONDS:String(duration),COLLECT_MIN_INTERVAL_SECONDS:String(min),COLLECT_MAX_INTERVAL_SECONDS:String(max),COLLECT_NIGHT_MULTIPLIER:String(nightMultiplier),LIKE_EVERY:String(likeEvery),RECOMMEND_EVERY:String(recommendEvery),COLLECT_STATE_URL:`http://127.0.0.1:${server.address().port}`,COLLECT_STATE_TOKEN:token,SUMMARY_PATH:files.summary,K6_NO_USAGE_REPORT:'true',COLLECT_SIMULATOR_TOKEN:collectorToken};
+Object.assign(env,selectionEnv);
 const child=spawn(process.env.K6_BIN||'k6',['run','--quiet','--log-format','raw','--console-output',files.audit,fileURLToPath(new URL('./collect.k6.js',import.meta.url))],{env,stdio:'inherit'});
 let finished=false;
 async function finish(code,signal){
  if(finished)return;finished=true;
+ await decide?.drain();
  if(!finishCollectionState({state,server,file:files.stateSummary,code,signal})){process.exitCode=1;return;}
  console.log(JSON.stringify({state_summary:files.stateSummary,audit:files.audit,resumed:state.resumed}));process.exitCode=code===0?0:1;
- if((process.env.COLLECT_VERIFY_AFTER??(personas?'1':'0'))==='1'){
+ if((process.env.COLLECT_VERIFY_AFTER??(personas&&!sleepEnabled?'1':'0'))==='1'){
   try{const report=await verifyCollection({...process.env,COLLECT_OUTPUT_PREFIX:prefix});console.log(JSON.stringify({verification_status:report.status}));if(report.status!=='api_checks_complete_features_pending')process.exitCode=1;}
   catch{console.error('COLLECTION_VERIFICATION_FAILED');process.exitCode=1;}
  }

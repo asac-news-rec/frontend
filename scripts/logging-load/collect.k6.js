@@ -9,7 +9,7 @@ import {createCollectionObserver} from './collection-observability.mjs';
 import {dataset,origin,validFeed,ackState} from './model.mjs';
 import {interestCategories,interestClicks} from './interest.mjs';
 import {recommendationSnapshot} from './interest-load.mjs';
-import {nextVisitAt} from './collection-schedule.mjs';
+import {nextVisitAt,nextAwakeAt} from './collection-schedule.mjs';
 import {viewedArticles} from './collection-view.mjs';
 
 const base=origin(__ENV.BASE_URL,__ENV.ALLOW_REMOTE_LOAD);
@@ -29,7 +29,7 @@ function ensure(ok,name){check(ok,{[name]:v=>Boolean(v)});if(!ok){beforeAbort?.(
 function audit(row){console.log(JSON.stringify(row));}
 function uuid(){const bytes=new Uint8Array(crypto.randomBytes(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const h=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;}
 function local(path,value){
- const params={headers:{Authorization:'Bearer '+__ENV.COLLECT_STATE_TOKEN,'Content-Type':'application/json'},timeout:'10s',tags:{name:'local/state'}};
+ const params={headers:{Authorization:'Bearer '+__ENV.COLLECT_STATE_TOKEN,'Content-Type':'application/json'},timeout:path.startsWith('/decision/')?'55s':'10s',tags:{name:'local/state'}};
  const response=value===undefined?http.get(__ENV.COLLECT_STATE_URL+path,params):http.post(__ENV.COLLECT_STATE_URL+path,JSON.stringify(value),params);
  ensure(response.status===200,'state_checkpoint_available');return json(response);
 }
@@ -55,7 +55,7 @@ export function setup(){
  const categories=remote('POST','/api/v1/category',null,'category');
  const list=json(categories)?.category_list;
  ensure(categories.status===200&&Array.isArray(list)&&input.groups.every(g=>interestCategories(g.reader).every(c=>list.includes(c))),'interest_categories_available');
- audit({kind:'run_config',run_id:meta.run_id,mode:'collect',selection:__ENV.PERSONAS?'nemotron-topics-v1':'interest',readers,groups:input.groups.length,interval_min_seconds:min,interval_max_seconds:max,view_policy:'synthetic-contiguous-5-v1',exposure_duration_ms:1000});
+ audit({kind:'run_config',run_id:meta.run_id,mode:'collect',selection:__ENV.COLLECT_SELECTION==='llm'?'nemotron-llm-v1':__ENV.PERSONAS?'nemotron-topics-v1':'interest',sleep_enabled:__ENV.COLLECT_SLEEP_ENABLED==='1',readers,groups:input.groups.length,interval_min_seconds:min,interval_max_seconds:max,view_policy:'synthetic-contiguous-5-v1',exposure_duration_ms:1000});
  return {run_id:meta.run_id};
 }
 function eventFor(kind,item){return {event_id:uuid(),event_type:kind,event_time:new Date().toISOString(),impression_id:item.impression_id,page_type:'list'};}
@@ -76,7 +76,7 @@ function deliver(slot,context,item){
    confirmed=true;
    (status==='accepted'?accepted:duplicates).add(1);
    audit({...context,kind:'event_ack',article_id:item.article_id,event_id:event.event_id,status});
-   if(event.event_type==='article_open'){state.clicks++;state.seen[item.article_id]=(state.seen[item.article_id]||0)+1;}
+   if(event.event_type==='article_open'){state.clicks++;state.seen[item.article_id]=(state.seen[item.article_id]||0)+1;state.recent_history=[...(state.recent_history??[]).filter(a=>a.article_id!==item.article_id),{article_id:item.article_id,title:item.title,summary:item.summary??''}].slice(-10);}
    else if(event.event_type==='like'){state.likes++;if(!state.liked.includes(item.article_id))state.liked.push(item.article_id);}
    else if(event.event_type==='exposure'){state.exposures=(state.exposures||0)+1;}
    state.pending=null;state.cursor++;save(slot);return;
@@ -108,6 +108,10 @@ export default function(data){
   for(const [name,value] of Object.entries(state.cookies))http.cookieJar().set(base,name,value,{path:'/',secure:base.startsWith('https:')});
  }
  if(Date.now()<state.next_at){sleep(Math.min(30,(state.next_at-Date.now())/1000));return;}
+ if(__ENV.COLLECT_SLEEP_ENABLED==='1'){
+  const wake=nextAwakeAt(Date.now(),state.sleep_profile);
+  if(wake>Date.now()){state.next_at=wake+slot*1000;save(slot);audit({kind:'reader_sleep',reader_slot:slot,wake_at:state.next_at});return;}
+ }
  const issued=remote('POST','/api/v1/user/anonymous',null,'user/anonymous'),id=json(issued)?.reader_id;
  ensure(issued.status===200&&typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id),'backend_reader_issued');
  ensure(state.reader_id===null||state.reader_id===id,'same_reader_after_resume');
@@ -117,20 +121,32 @@ export default function(data){
  audit({...context,kind:'reader_binding'});session(slot);
  if(recommendEvery&&!observedThisRun){probe(context,group,state.visits===0&&state.clicks===0?'baseline':'before_activity');observedThisRun=true;state.baseline_done=true;save(slot);}
  if(state.queue===null){
+  let viewed=state.decision_view;
+  if(!viewed){
   const filter=isNemotron(group.reader)?{}:{category:interestCategories(group.reader)[0]};
   const response=remote('POST','/api/v1/news/feed',JSON.stringify(filter),'news/feed'),feed=json(response);
   if(response.status!==200||!validFeed(feed,id))audit({...context,kind:'feed_validation_failed',http_status:response.status,collection_enabled:feed?.collection_enabled,item_count:Array.isArray(feed?.items)?feed.items.length:null,has_request_id:typeof feed?.request_id==='string',has_served_at:Number.isFinite(Date.parse(feed?.served_at)),reader_matches:feed?.reader_id===undefined||feed.reader_id===id});
   ensure(response.status===200&&validFeed(feed,id),'feed_and_served_ack_verified');
   audit({...context,kind:'feed',filter,served_at:feed.served_at,items:feed.items.map(i=>({article_id:i.article_id,impression_id:i.impression_id,position:i.position,category:i.category}))});
-  const pattern=group.sessions[state.visits%group.sessions.length];
-  const viewed=viewedArticles(feed.items,state.visits);
+  viewed=viewedArticles(feed.items,state.visits);
   audit({...context,kind:'view_plan',policy:'synthetic-contiguous-5-v1',duration_ms:1000,items:viewed.map(i=>({article_id:i.article_id,impression_id:i.impression_id}))});
-  const choice=interestClicks(group.reader,viewed,pattern.clicks.length,state.visits,state.seen);
+  if(__ENV.COLLECT_SELECTION==='llm'){state.decision_view=viewed;save(slot);}
+  }
+  const pattern=group.sessions[state.visits%group.sessions.length];
+  let choice;
+  if(__ENV.COLLECT_SELECTION==='llm'){
+   const result=local('/decision/'+slot,{visit:state.visits,articles:viewed});
+   if(result.status==='deferred'){state.next_at=result.until;save(slot);audit({...context,kind:'llm_deferred',reason:result.reason,next_at:result.until});return;}
+   ensure(['ok','unavailable'].includes(result.status)&&(result.article_id===null||viewed.some(a=>a.article_id===result.article_id)),'llm_choice_valid');
+   const selected=viewed.filter(a=>a.article_id===result.article_id);
+   choice={selected,policy:'nemotron-llm-v1',requested:1,shortfall:1-selected.length,decision:result};
+  }else choice=interestClicks(group.reader,viewed,pattern.clicks.length,state.visits,state.seen);
   if(!isNemotron(group.reader))ensure(choice.eligible>0,'interest_articles_available');
   audit({...context,kind:'interest_selection',policy:choice.policy,decision:choice.decision,requested:choice.requested,shortfall:choice.shortfall,selected:choice.selected.map(i=>({article_id:i.article_id,category:i.category}))});
-  state.queue=[...viewed.map(item=>({kind:'exposure',item})),...choice.selected.flatMap(item=>[{kind:'open',item},{kind:'like',item}])];state.cursor=0;save(slot);
+  state.queue=[...viewed.map(item=>({kind:'exposure',item})),...choice.selected.flatMap(item=>[{kind:'open',item},{kind:'like',item}])];state.decision_view=null;state.cursor=0;save(slot);
  }
  while(state.cursor<state.queue.length){
+  if(__ENV.COLLECT_SLEEP_ENABLED==='1'&&!state.pending){const wake=nextAwakeAt(Date.now(),state.sleep_profile);if(wake>Date.now()){state.next_at=wake+slot*1000;save(slot);return;}}
   const step=state.queue[state.cursor],item=step.item;
   if(step.kind==='exposure'){
    if(!state.pending){
@@ -158,7 +174,8 @@ export default function(data){
   else {state.liked.push(item.article_id);state.pending=null;state.cursor++;save(slot);}
  }
  if(recommendEvery&&(state.visits+1)%recommendEvery===0)probe(context,group,'after_activity');
- state.visits++;state.queue=null;state.cursor=0;state.next_at=nextVisitAt(Date.now(),min,max,Math.random(),Number(__ENV.COLLECT_NIGHT_MULTIPLIER));save(slot);
+ state.visits++;state.queue=null;state.cursor=0;state.next_at=nextVisitAt(Date.now(),min,max,Math.random(),__ENV.COLLECT_SLEEP_ENABLED==='1'?1:Number(__ENV.COLLECT_NIGHT_MULTIPLIER));
+ if(__ENV.COLLECT_SLEEP_ENABLED==='1'){const wake=nextAwakeAt(state.next_at,state.sleep_profile);if(wake>state.next_at)state.next_at=wake+slot*1000;}save(slot);
  audit({...context,kind:'visit_completed'});completed.add(1);
 }
 export function handleSummary(data){return {[__ENV.SUMMARY_PATH]:JSON.stringify({mode:'collect',metrics_version:2,inference_verified:false,notes:'Built-in HTTP metrics include local checkpoints; remote_* metrics exclude them. elapsed_ms includes connection setup and waiting, not just HTTP transfer. Retries count actual additional sends within one delivery loop, not checkpoint replay across runs. Missing route samples mean not called, not zero latency. State summary is cumulative; audit/metrics cover this process only.',metrics:data.metrics},null,2)};}
