@@ -54,7 +54,7 @@ test('served hook failure preserves news response while real backend failure sta
  },onFeed:async()=>{hooks++;throw new Error('PostgreSQL unavailable');}});
  const server=createServer(async(req,res)=>{await proxy(req,res,new URL(req.url,origin).pathname);});server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
  const request=()=>fetch(`http://127.0.0.1:${server.address().port}/api/news/feed`,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({})});
- let response=await request();assert.equal(response.status,200);assert.deepEqual(await response.json(),{items:[],next_cursor:null,collection_enabled:false});assert.equal(hooks,1);
+ let response=await request();assert.equal(response.status,200);assert.deepEqual(await response.json(),{items:[],next_cursor:null,collection_enabled:false,collection_retryable:false});assert.equal(hooks,1);
  mode='backend-network';response=await request();assert.equal(response.status,503);assert.deepEqual(await response.json(),{error:'BACKEND_UNAVAILABLE'});
  mode='backend-http';response=await request();assert.equal(response.status,503);assert.deepEqual(await response.json(),{error:'NEWS_UNAVAILABLE'});assert.equal(hooks,1);
 });
@@ -105,13 +105,13 @@ test('수집 타임아웃 진단은 사유와 시간만 기록하고 HTTP 200 �
  const server=createServer((req,res)=>proxy(req,res,'/api/news/feed'));
  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(r=>server.close(r)));
  const request=()=>fetch(`http://127.0.0.1:${server.address().port}/api/news/feed`,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:'{}'});
- const response=await request();assert.equal(response.status,200);assert.equal((await response.json()).collection_enabled,false);
+ const response=await request();assert.equal(response.status,200);const timedOut=await response.json();assert.equal(timedOut.collection_enabled,false);assert.equal(timedOut.collection_retryable,true);
  assert.equal(warnings[0].reason,'SERVED_ACK_TIMEOUT');assert.equal(typeof warnings[0].elapsed_ms,'number');
  failure=new Error('private-cookie');await request();assert.equal(warnings[1].reason,'SERVED_ACK_FAILED');
  for(const code of collectionErrorCodes){
   failure=new CollectionError(code);failure.message='private changed message';
   const response=await request();assert.equal(response.status,200);
-  assert.equal((await response.json()).collection_enabled,false);
+  const failed=await response.json();assert.equal(failed.collection_enabled,false);assert.equal(failed.collection_retryable,false);
   assert.equal(warnings.at(-1).reason,code);
  }
  failure=new DOMException('private','AbortError');await request();assert.equal(warnings.at(-1).reason,'SERVED_ACK_TIMEOUT');

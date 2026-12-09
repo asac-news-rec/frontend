@@ -22,6 +22,7 @@ const min=integer(process.env.COLLECT_MIN_INTERVAL_SECONDS,1500,local?1:60,86400
 const spread=integer(process.env.COLLECT_INITIAL_SPREAD_SECONDS,min,0,86400),resumeSpread=integer(process.env.COLLECT_RESUME_SPREAD_SECONDS,60,0,86400);
 const likeEvery=integer(process.env.LIKE_EVERY,3,0,10000),recommendEvery=integer(process.env.RECOMMEND_EVERY,0,0,10000);
 const nightMultiplier=integer(process.env.COLLECT_NIGHT_MULTIPLIER,3,1,24);
+const attempts=integer(process.env.COLLECT_HTTP_MAX_ATTEMPTS,6,1,6),deferSeconds=integer(process.env.COLLECT_RETRY_DEFER_SECONDS,300,local?1:60,86400);
 const keyText=process.env.COLLECT_STATE_KEY??(process.env.COLLECT_KEY_FILE?readFileSync(process.env.COLLECT_KEY_FILE,'utf8').trim():'');
 if(!/^[A-Za-z0-9+/]{43}=$/.test(keyText))throw new Error('BASE64_STATE_KEY_REQUIRED');
 if(!process.env.COLLECT_STATE_DIR)throw new Error('COLLECT_STATE_DIR_REQUIRED');
@@ -46,6 +47,7 @@ try{
 const token=randomBytes(32).toString('hex'),server=collectionStateServer(state,token);
 server.listen(0,'127.0.0.1');await once(server,'listening');
 const env={...collectionChildEnv(process.env),VUS:String(readers),DURATION_SECONDS:String(duration),COLLECT_MIN_INTERVAL_SECONDS:String(min),COLLECT_MAX_INTERVAL_SECONDS:String(max),COLLECT_NIGHT_MULTIPLIER:String(nightMultiplier),LIKE_EVERY:String(likeEvery),RECOMMEND_EVERY:String(recommendEvery),COLLECT_STATE_URL:`http://127.0.0.1:${server.address().port}`,COLLECT_STATE_TOKEN:token,SUMMARY_PATH:files.summary,K6_NO_USAGE_REPORT:'true',COLLECT_SIMULATOR_TOKEN:collectorToken};
+Object.assign(env,{COLLECT_HTTP_MAX_ATTEMPTS:String(attempts),COLLECT_RETRY_DEFER_SECONDS:String(deferSeconds)});
 const child=spawn(process.env.K6_BIN||'k6',['run','--quiet','--log-format','raw','--console-output',files.audit,fileURLToPath(new URL('./collect.k6.js',import.meta.url))],{env,stdio:'inherit'});
 let finished=false;
 async function finish(code,signal){

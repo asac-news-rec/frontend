@@ -1,0 +1,52 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {runInNewContext} from 'node:vm';
+import {collectorSource} from './helpers/collector-source.mjs';
+import {createCollectionObserver} from '../scripts/logging-load/collection-observability.mjs';
+import {validFeed,ackState} from '../scripts/logging-load/model.mjs';
+const response=(status,body={},headers={})=>({status,headers,json:()=>body});
+const feed={reader_id:'reader',collection_enabled:false,collection_retryable:true,request_id:'request',served_at:'2026-12-09T00:00:00Z',items:[{article_id:'a',impression_id:'old-impression',position:1}]};
+function harness(responses){
+ const waits=[],calls=[],audit=[],states=new Map();let vu=1,now=Date.parse('2026-12-09T00:00:00Z');
+ class Metric{add(){}}
+ const ctx={__ENV:{BASE_URL:'http://localhost:4173',COLLECT_STATE_URL:'http://127.0.0.1:4000',COLLECT_STATE_TOKEN:'fixture',VUS:'2',DURATION_SECONDS:'60',COLLECT_MIN_INTERVAL_SECONDS:'10',COLLECT_MAX_INTERVAL_SECONDS:'10',LIKE_EVERY:'0',RECOMMEND_EVERY:'0'},
+  Counter:Metric,Trend:Metric,Rate:Metric,origin:x=>x,dataset:()=>({groups:[{reader:{reader_key:'r',origin_persona_id:'p'},sessions:[{clicks:[]}]}]}),open:()=> '{}',createCollectionObserver,validFeed,ackState,
+  Date:class extends Date{static now(){return now;}},check:()=>true,sleep:s=>{waits.push(s);},console:{log:s=>audit.push(JSON.parse(s))},
+  execution:{vu:{get idInTest(){return vu;}},test:{abort:reason=>{throw new Error('ABORT:'+reason);}}},
+  http:{request:(method,url,body)=>{calls.push({method,url,body});const next=responses.shift();assert.ok(next,'unexpected extra request');return next;},
+   post:(url,body)=>{const s=JSON.parse(body);states.set(vu,s);return response(200,{revision:s.revision+1});},get:()=>response(200,{}),cookieJar:()=>({set(){},cookiesForURL:()=>({news_reader:['stable-cookie']})})},
+  interestCategories:()=>['sports'],nextVisitAt:t=>t+10000,interestClicks:()=>({eligible:1,selected:[],requested:0,shortfall:0}),viewedArticles:()=>[]};
+ const api=runInNewContext(collectorSource()+'\n;({requestWithRetry,deliver,iteration,observer,setState(value){state=value;},getState(){return state;}})',ctx);
+ api.observer.initialize();
+ return {api,waits,calls,audit,states,setVu:n=>{vu=n;},advance:ms=>{now+=ms;}};
+}
+test('fifth transient failure followed by sixth success returns only the ACK-confirmed feed',()=>{
+ const good={...feed,collection_enabled:true,items:[{...feed.items[0],impression_id:'new-impression'}]};
+ const h=harness([...Array(5).fill(response(200,feed)),response(200,good)]);
+ assert.equal(h.api.requestWithRetry('POST','/feed','{}','news/feed','reader').json().items[0].impression_id,'new-impression');
+ assert.equal(h.calls.length,6);assert.deepEqual(h.waits,[1,2,4,8,16]);
+});
+test('authentication, mismatched reader and unmarked collection disable do not retry',()=>{
+ for(const r of [response(403,{error:'FORBIDDEN'}),response(200,{...feed,collection_retryable:false})]){
+  const h=harness([r]);assert.equal(h.api.requestWithRetry('POST','/feed','{}','news/feed','reader'),r);assert.equal(h.calls.length,1);
+ }
+ const h=harness([response(200,{...feed,reader_id:'other'})]);assert.throws(()=>h.api.requestWithRetry('POST','/feed','{}','news/feed','reader'),/ABORT:retry_reader_identity_verified/);assert.equal(h.calls.length,1);
+});
+test('same event payload survives five failures and duplicate ACK on the sixth attempt',()=>{
+ const h=harness([...Array(5).fill(response(503)),response(200,{results:[{event_id:'event',status:'duplicate'}]})]);
+ h.api.setState({revision:0,reader_id:'reader',pending:{event:{event_id:'event',event_type:'exposure'}},cursor:0,exposures:0});
+ h.api.deliver(0,{},{});assert.equal(h.api.getState().pending,null);assert.equal(h.api.getState().exposures,1);
+ assert.equal(new Set(h.calls.map(c=>c.body)).size,1);assert.equal(h.calls.length,6);
+});
+test('six failed reader requests defer only that reader and another reader completes',()=>{
+ const id='00000000-0000-7000-8000-000000000001';
+ const bad=Array(6).fill(response(503));
+ const good=[response(200,{reader_id:id}),response(200,{reader_id:id}),response(200,{...feed,reader_id:id,collection_enabled:true})];
+ const h=harness([...bad,...good,...good]);
+ const fresh=()=>({revision:0,reader_id:id,cookies:{news_reader:'stable-cookie'},next_at:0,queue:null,pending:null,visits:0,clicks:0,seen:{},liked:[]});
+ h.api.setState(fresh());h.api.iteration({run_id:'run'});
+ const deferred=h.api.getState();assert.equal(deferred.visits,0);assert.equal(deferred.next_at,Date.parse('2026-12-09T00:05:00Z'));assert.equal(deferred.deferred_visit.failures,1);
+ h.setVu(2);h.api.setState(fresh());h.api.iteration({run_id:'run'});assert.equal(h.api.getState().visits,1);
+ h.advance(301000);h.setVu(1);h.api.setState(deferred);h.api.iteration({run_id:'run'});assert.equal(h.api.getState().visits,1);assert.equal(h.api.getState().deferred_visit,null);
+ assert.equal(h.audit.filter(r=>r.kind==='visit_deferred').length,1);assert.equal(h.audit.filter(r=>r.kind==='visit_recovered').length,1);
+});
