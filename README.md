@@ -163,3 +163,7 @@ git diff --check
 유지합니다. 최초 sidecar·Secret·IAM 설정과 명시적 활성화가 필요합니다.
 [설정·검증·롤백](docs/logging-server/cloud-run-deployment.md#news-feed-행동-게이트웨이-인프라-준비-후-활성화)을
 따르며, 실제 dev 준비 확인 전에는 활성화하지 않습니다. 앱 토큰과 IAM ID 토큰은 서버에만 둡니다.
+
+## 로컬 브라우저 독자 테스트
+
+기존 Nemotron 독자가 실제 배포 화면을 탐색하며 로그를 쌓는 실행은 `npm run agent:surf`입니다. DeepSeek가 보이는 텍스트를 판단하고 실제 Chromium에서 클릭·스크롤·체류합니다. 기존 k6 독자 쿠키 이전, 비용 제한, 로컬 실행은 [브라우저 독자 가이드](docs/behavior-collection/local-browser-readers.md)를 참고하세요.
