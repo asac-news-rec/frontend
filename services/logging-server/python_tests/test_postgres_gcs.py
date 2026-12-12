@@ -21,6 +21,7 @@ from logging_service.exporter import Exporter
 from logging_service.gcs import GCSSink
 from logging_service.interval_export import export_interval
 from logging_service.postgres import PostgresStore
+from logging_service.postgres_pool import PooledPostgresStore
 from logging_service.schema import iso
 
 pytestmark = pytest.mark.skipif(not os.environ.get("TEST_POSTGRES_URL") or not os.environ.get("STORAGE_EMULATOR_HOST"), reason="Opt-in PostgreSQL + GCS emulator integration")
@@ -146,7 +147,7 @@ def test_retention_preserves_failed_exports_and_gcs_deletion_metadata(database, 
     assert exporter.flush(True) == 1
     now += 24 * 60 * 60 * 1000 + 1
     assert store.prune_exported_records() == {"actions": 0, "served": 0}
-    assert store.counts() == {"actions": 1, "served": 1}
+    assert store.counts() == {"actions": 1, "served": 0}
     assert store.jobs(True)[0]["job_id"] == action_job["job_id"]
 
     sink.remove(action_job["object_name"])
@@ -159,6 +160,38 @@ def test_retention_preserves_failed_exports_and_gcs_deletion_metadata(database, 
     exporter.delete("reader")
     assert not list(sink.client.list_blobs(sink.bucket, prefix=sink.prefix))
     store.close()
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_uploaded_payload_cleanup_preserves_late_actions_and_retries(database, sink, pooled):
+    with closing(PostgresStore(database)) as worker, closing(
+        (PooledPostgresStore if pooled else PostgresStore)(database)
+    ) as api:
+        row, event = records()
+        assert api.intake_served({"records": [row]})["results"][0]["status"] == "accepted"
+        assert api.intake_actions({"events": [event]}, "reader", True)["results"][0]["status"] == "accepted"
+        assert worker.prune_exported_records() == {"actions": 0, "served": 0}
+        assert worker.counts() == {"actions": 1, "served": 1}
+
+        exporter = Exporter(worker, sink)
+        assert exporter.flush(True) == 2
+        assert worker.prune_exported_records() == {"actions": 0, "served": 0}
+        assert worker.counts() == {"actions": 0, "served": 0}
+        assert worker.get("served_records", "impression_id", "imp")["canonical_json"] == ""
+        assert worker.get("action_records", "event_id", event["event_id"])["canonical_json"] == ""
+        assert exporter.flush(True) == 0
+        assert len(list(sink.client.list_blobs(sink.bucket, prefix=sink.prefix))) == 4
+
+        assert api.intake_served({"records": [row]})["results"][0]["status"] == "duplicate"
+        assert api.intake_actions({"events": [event]}, "reader", True)["results"][0]["status"] == "duplicate"
+        changed = {**event, "event_type": "like"}
+        assert api.intake_actions({"events": [changed]}, "reader", True)["results"][0]["code"] == "EVENT_ID_CONFLICT"
+        late = {**changed, "event_id": str(uuid4())}
+        assert api.intake_actions({"events": [late]}, "reader", True, max_records=1)["results"][0]["status"] == "accepted"
+        assert exporter.flush(True) == 1
+        exporter.delete("reader")
+        assert not list(sink.client.list_blobs(sink.bucket, prefix=sink.prefix))
+        assert worker.get("served_records", "impression_id", "imp") is None
 
 
 def test_multiple_api_connections_and_worker_lock(database, sink):

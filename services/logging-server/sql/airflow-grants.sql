@@ -12,6 +12,8 @@ GRANT SELECT ON behavior_logging.schema_version,
     TO :"airflow_role";
 GRANT SELECT, DELETE ON behavior_logging.served_records,
     behavior_logging.action_records TO :"airflow_role";
+GRANT UPDATE (canonical_json) ON behavior_logging.served_records,
+    behavior_logging.action_records TO :"airflow_role";
 GRANT SELECT, INSERT, DELETE ON behavior_logging.export_members TO :"airflow_role";
 GRANT SELECT, INSERT ON behavior_logging.export_jobs TO :"airflow_role";
 GRANT UPDATE (status, attempts, last_error, next_attempt_at, storage_receipt, content)

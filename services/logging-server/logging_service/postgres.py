@@ -21,6 +21,8 @@ INTAKE_LOCK = 2700101
 EXPORT_LOCK = 2700102
 PREPARE_LOCK = 2700104
 PRUNE_BATCH_SIZE = 500
+# Preserve identities for late events and retries after removing the original JSON.
+ARCHIVED_PAYLOAD = ""
 logger = logging.getLogger(__name__)
 
 
@@ -217,13 +219,28 @@ class PostgresStore(Store):
                     counts[stream] += removed
                     if removed < PRUNE_BATCH_SIZE:
                         break
-            # Metadata-only cleanup does not need to stop intake. Keep receipts
-            # and names so user deletion still removes the previously stored files.
+                while True:
+                    with self.transaction():
+                        archived = self.connection.execute(f"""
+                            WITH candidates AS MATERIALIZED (
+                                SELECT r.{key} FROM {table} r
+                                JOIN export_members m ON m.stream=%s AND m.record_id=r.{key}
+                                JOIN export_jobs j USING (job_id)
+                                WHERE r.canonical_json <> %s AND j.status='uploaded'
+                                AND j.storage_receipt->>'generation' IS NOT NULL
+                                ORDER BY r.received_at, r.{key} LIMIT %s
+                            )
+                            UPDATE {table} r SET canonical_json=%s
+                            FROM candidates c WHERE r.{key}=c.{key}
+                            """, (stream, ARCHIVED_PAYLOAD, PRUNE_BATCH_SIZE, ARCHIVED_PAYLOAD)).rowcount
+                    if archived < PRUNE_BATCH_SIZE:
+                        break
+            # Uploaded jobs retain names and receipts for reader deletion. Clearing
+            # the copy of their payload cannot affect retries of unuploaded jobs.
             self.connection.execute("""
                 UPDATE export_jobs j SET content=''
                 WHERE j.status='uploaded' AND j.content<>''
                 AND j.storage_receipt->>'generation' IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM export_members m WHERE m.job_id=j.job_id)
                 """)
             return counts
 
@@ -284,6 +301,7 @@ class PostgresStore(Store):
 def postgres_counts(db):
     # Exact read-only snapshot for readiness/legacy intake. Pooled admission samples
     # this once per second instead of updating a single counter on every row write.
-    row = db.execute("SELECT (SELECT count(*) FROM served_records) AS served, "
-                     "(SELECT count(*) FROM action_records) AS actions").fetchone()
+    row = db.execute("SELECT (SELECT count(*) FROM served_records WHERE canonical_json<>?) AS served, "
+                     "(SELECT count(*) FROM action_records WHERE canonical_json<>?) AS actions",
+                     (ARCHIVED_PAYLOAD, ARCHIVED_PAYLOAD)).fetchone()
     return {"served": row["served"], "actions": row["actions"]}

@@ -112,7 +112,11 @@ Airflow 2.10 또는 3의 DAG 폴더에 `dags/export_behavior_logs.py`를 배포�
 
 API는 PostgreSQL 커밋 후 ACK합니다. Airflow 태스크는 GCS 업로드 중 수신 트랜잭션 잠금을 잡지 않습니다.
 
-같은 DAG의 `prune_postgresql` 태스크는 업로드 태스크와 별도로 실행합니다. 수신 시각과 발생 시각 모두 24시간이 지난 행 중 GCS 업로드 및 manifest 저장이 완료되고 generation이 기록된 행만 PostgreSQL에서 정리합니다. 미배정·실패·재시도 대기 행은 24시간이 지나도 보존합니다. 남은 행동이 참조하는 served 행도 유지합니다. 정리는 DAG 실행 시점에 수행하므로 실제 보관 시간은 실행 간격과 업로드 상태에 따라 24시간을 넘을 수 있습니다. 업로드한 작업의 원본이 모두 정리되면 DB의 작업 본문도 비우고, GCS 사용자 삭제에 필요한 객체명과 업로드 영수증을 남깁니다.
+같은 DAG의 `prune_postgresql` 태스크는 GCS 객체와 매니페스트 저장이 끝나고 generation이 기록된 로그의 원본 JSON과 export 작업 본문을 비웁니다. 수집 상한은 PostgreSQL에 원본 JSON이 남은 행에 적용합니다. 미배정·실패·재시도 대기 행의 원본은 보존합니다.
+
+원본 JSON을 비운 뒤에도 지연 행동의 노출 확인, 재전송 중복 판정, 사용자 삭제에 필요한 데이터와 업로드 영수증을 유지합니다. 로그의 수신 시각과 발생 시각 모두 24시간이 지나면 GCS 저장이 확인된 행을 삭제합니다. 다른 행동이 참조하는 노출 행은 해당 행동이 정리될 때까지 남습니다.
+
+적용 시 최신 로깅 서비스와 Airflow 작업 이미지를 함께 사용합니다. 작업 이미지 교체 전에 `sql/airflow-grants.sql`을 적용해 Airflow 역할에 원본 JSON 열 갱신 권한을 부여합니다.
 
 로깅 API가 시작할 때 PostgreSQL `behavior_logging` 스키마와 로그·내보내기 테이블을 초기화합니다. Airflow는 접속 시 스키마 버전을 확인합니다. 초기 구현은 수신·용량·철회 판정을 짧은 트랜잭션 advisory lock으로 직렬화합니다. Airflow 태스크는 별도 session advisory lock으로 한 번에 하나만 export하며, 프로세스 종료 시 PostgreSQL이 잠금을 해제합니다. 부하 증가 시 수신 lock·전체 count·준비 작업량 최적화가 필요합니다.
 
